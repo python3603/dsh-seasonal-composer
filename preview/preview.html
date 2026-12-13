@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DSH Seasonal Composer · 本地实时预览</title>
+  <style>
+    :root { --bg: #f6f7fb; --card: #ffffff; --text: #18181b; --muted: #71717a; --border: rgba(15, 23, 42, .12); }
+    body[data-ds-dark-theme] { --bg: #13151a; --card: #1d2028; --text: #f4f4f5; --muted: #a1a1aa; --border: rgba(255, 255, 255, .12); }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; transition: background .2s ease, color .2s ease; padding: 24px; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; max-width: 820px; }
+    .toolbar button { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; font: 12.5px/1.2 inherit; }
+    .toolbar button.active { border-color: #3b82f6; background: rgba(59, 130, 246, .16); font-weight: 600; }
+    .stage { width: min(720px, 100%); padding-top: 84px; }
+    .composer { border-radius: 20px; border: 1px solid var(--border); background: var(--card); padding: 14px 16px 12px; box-shadow: 0 8px 28px rgba(0,0,0,.08); transition: box-shadow .25s ease, border-color .25s ease; }
+    .composer textarea { width: 100%; min-height: 64px; resize: none; border: 0; outline: none; background: transparent; color: var(--text); font: 15px/1.55 inherit; }
+    .composer__bar { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
+    .send { padding: 6px 14px; border-radius: 999px; border: 0; background: #2563eb; color: #fff; font: 600 12.5px/1.2 inherit; cursor: pointer; }
+  </style>
+</head>
+<body data-ds-dark-theme>
+  <div class="toolbar" id="controls"></div>
+  <div class="toolbar" id="intensityBar"></div>
+  <div class="stage">
+    <div class="composer" data-composer-card id="card">
+      <textarea id="input" placeholder="在这里打字或按 Enter 体验四季与节日互动特效…"></textarea>
+      <div class="composer__bar">
+        <span id="status"></span>
+        <button class="send" id="sendBtn" type="button">发送（触发彩蛋迸发）</button>
+      </div>
+    </div>
+  </div>
+  <script type="module">
+    import { resolveActiveState } from "../src/calendar.mjs";
+    import { THEMES, SEASON_IDS, FESTIVAL_IDS, getThemeById } from "../src/themes.mjs";
+    import { DEFAULT_SETTINGS, INTENSITY_LEVELS, intensityProfile } from "../src/settings.mjs";
+    import { createSeasonalRenderer } from "../src/renderer.mjs";
+
+    const settings = { ...DEFAULT_SETTINGS };
+    const card = document.getElementById("card");
+    const status = document.getElementById("status");
+    const controls = document.getElementById("controls");
+    const intensityBar = document.getElementById("intensityBar");
+
+    function activeTheme() {
+      const st = resolveActiveState(settings, new Date());
+      return { st, theme: getThemeById(st.activeId) };
+    }
+
+    let isDark = true;
+    const init = activeTheme();
+    const renderer = createSeasonalRenderer(card, { theme: init.theme, settings, isDark });
+
+    function refresh() {
+      const { st, theme } = activeTheme();
+      const prof = intensityProfile(settings.intensity);
+      renderer.update({ theme, settings, isDark });
+      status.textContent = `${theme.icon} ${theme.label}（${theme.subtitle}）· ${prof.label} ${prof.mult}× · ${st.solarLabel} ${st.lunarLabel}`;
+      for (const b of controls.querySelectorAll("button[data-id]")) {
+        b.classList.toggle("active", b.dataset.id === settings.override);
+      }
+      for (const b of intensityBar.querySelectorAll("button[data-lvl]")) {
+        b.classList.toggle("active", b.dataset.lvl === settings.intensity);
+      }
+    }
+
+    const items = [
+      { id: "auto", text: "🌐 自动" },
+      ...SEASON_IDS.map((id) => ({ id, text: `${THEMES[id].icon} ${THEMES[id].label}（${THEMES[id].monthsNorth}）` })),
+      ...FESTIVAL_IDS.map((id) => ({ id, text: `${THEMES[id].icon} ${THEMES[id].label}` })),
+    ];
+    for (const item of items) {
+      const btn = document.createElement("button");
+      btn.dataset.id = item.id;
+      btn.textContent = item.text;
+      btn.onclick = () => { settings.override = item.id; refresh(); renderer.triggerBurst("send"); };
+      controls.appendChild(btn);
+    }
+
+    for (const lvl of INTENSITY_LEVELS) {
+      const btn = document.createElement("button");
+      btn.dataset.lvl = lvl.id;
+      btn.textContent = `${lvl.label} (${lvl.mult}×)`;
+      btn.onclick = () => { settings.intensity = lvl.id; refresh(); renderer.triggerBurst("send"); };
+      intensityBar.appendChild(btn);
+    }
+    const modeBtn = document.createElement("button");
+    modeBtn.textContent = "🌗 切换深/浅色";
+    modeBtn.onclick = () => {
+      isDark = !isDark;
+      if (isDark) document.body.setAttribute("data-ds-dark-theme", "");
+      else document.body.removeAttribute("data-ds-dark-theme");
+      refresh();
+    };
+    intensityBar.appendChild(modeBtn);
+
+    document.getElementById("input").addEventListener("input", () => renderer.triggerBurst("typing"));
+    document.getElementById("input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); renderer.triggerBurst("send"); }
+    });
+    document.getElementById("sendBtn").addEventListener("click", () => renderer.triggerBurst("send"));
+    refresh();
+  </script>
+</body>
+</html>
