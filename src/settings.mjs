@@ -14,12 +14,19 @@ export const INTENSITY_LEVELS = [
   { id: "festive", label: "盛典", mult: 2.85, sizeBoost: 1.22, glowBoost: 1.60, burstBoost: 2.50, fwBoost: 2.60 },
 ];
 
+export const PERF_MODES = [
+  { id: "eco",      label: "省电", fps: 30,  blurFps: 12, maxDpr: 1.0, hint: "30fps · 1×" },
+  { id: "balanced", label: "均衡", fps: 60,  blurFps: 18, maxDpr: 1.5, hint: "60fps · 1.5×" },
+  { id: "ultra",    label: "高刷", fps: 120, blurFps: 30, maxDpr: 2.0, hint: "120fps · 2×" },
+];
+
 export const DEFAULT_SETTINGS = {
   enabled: true,
   override: "auto",       // "auto" | season id | festival id
   hemisphere: "north",    // "north" | "south"
   festivals: true,        // 是否在节日窗口自动启用节日特效
   intensity: "normal",    // "whisper" | "subtle" | "normal" | "rich" | "festive"
+  perfMode: "balanced",   // "eco" | "balanced" | "ultra"
   typingBurst: true,      // 打字 / 发送时的轻风迸发互动
   rimDecor: true,         // 顶边特色装饰（微积雪 / 圣诞彩灯 / 春节灯笼 / 满月等）
   borderGlow: true,       // 输入框柔和季节氛围光边
@@ -27,6 +34,7 @@ export const DEFAULT_SETTINGS = {
 };
 
 const VALID_INTENSITIES = new Set(INTENSITY_LEVELS.map((x) => x.id));
+const VALID_PERF_MODES = new Set(PERF_MODES.map((x) => x.id));
 
 export function normalizeSettings(input) {
   const src = input && typeof input === "object" ? input : {};
@@ -40,6 +48,7 @@ export function normalizeSettings(input) {
     hemisphere: src.hemisphere === "south" ? "south" : "north",
     festivals: src.festivals !== false,
     intensity: VALID_INTENSITIES.has(src.intensity) ? src.intensity : "normal",
+    perfMode: VALID_PERF_MODES.has(src.perfMode) ? src.perfMode : "balanced",
     typingBurst: src.typingBurst !== false,
     rimDecor: src.rimDecor !== false,
     borderGlow: src.borderGlow !== false,
@@ -86,4 +95,11 @@ export function intensityProfile(intensity) {
 
 export function intensityMultiplier(intensity) {
   return intensityProfile(intensity).mult;
+}
+
+export function perfProfile(perfMode) {
+  for (let i = 0; i < PERF_MODES.length; i += 1) {
+    if (PERF_MODES[i].id === perfMode) return PERF_MODES[i];
+  }
+  return PERF_MODES[1];
 }

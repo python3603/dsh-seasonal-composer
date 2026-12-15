@@ -6,7 +6,7 @@
  */
 import { resolveActiveState, getMeteorologicalSeason, detectFestival, getChineseLunarDate, isChineseNewYearEve, getSolarYmd } from "./calendar.mjs";
 import { THEMES, SEASON_IDS, FESTIVAL_IDS, getThemeById } from "./themes.mjs";
-import { DEFAULT_SETTINGS, INTENSITY_LEVELS, SETTINGS_KEY, SETTINGS_EVENT, normalizeSettings, readSettings, writeSettings, intensityProfile } from "./settings.mjs";
+import { DEFAULT_SETTINGS, INTENSITY_LEVELS, PERF_MODES, SETTINGS_KEY, SETTINGS_EVENT, normalizeSettings, readSettings, writeSettings, intensityProfile, perfProfile } from "./settings.mjs";
 import { createSeasonalRenderer } from "./renderer.mjs";
 
 export const PACKAGE_ID = "dsh-seasonal-composer";
@@ -22,39 +22,39 @@ export const CSS = [
   ".dsc-pill:active{transform:scale(.96)}",
   ".dsc-pill[data-off='1']{opacity:.52}",
   ".dsc-pill__icon{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;font-size:13px;line-height:1}",
-  ".dsc-popover{position:fixed;z-index:2147483000;width:356px;max-width:calc(100vw - 24px);max-height:calc(100vh - 32px);overflow:auto;padding:13px 14px;border-radius:14px;box-sizing:border-box;background:var(--dsw-alias-bg-base,#ffffff);color:var(--dsw-alias-label-pri,#18181b);border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.25));box-shadow:0 16px 40px rgba(0,0,0,.22);font:12.5px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;backdrop-filter:blur(14px)}",
+  ".dsc-popover{position:fixed;z-index:2147483000;width:356px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow-y:auto;overscroll-behavior:contain;padding:11px 13px;border-radius:14px;box-sizing:border-box;background:var(--dsw-alias-bg-base,#ffffff);color:var(--dsw-alias-label-pri,#18181b);border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.25));box-shadow:0 16px 40px rgba(0,0,0,.22);font:12.5px/1.45 system-ui,-apple-system,'Segoe UI',sans-serif;backdrop-filter:blur(10px)}",
   "body[data-ds-dark-theme] .dsc-popover{background:var(--dsw-alias-bg-base,#1f2128);color:var(--dsw-alias-label-pri,#f4f4f5);border-color:rgba(255,255,255,.12);box-shadow:0 18px 44px rgba(0,0,0,.48)}",
-  ".dsc-pop__head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}",
+  ".dsc-pop__head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}",
   ".dsc-pop__title{font-size:13.5px;font-weight:650;display:flex;align-items:center;gap:6px}",
-  ".dsc-pop__meta{font-size:11.5px;opacity:.76;margin-bottom:10px;padding:7px 9px;border-radius:9px;background:rgba(128,128,128,.08)}",
-  ".dsc-pop__sec{margin:10px 0 6px;font-size:11px;font-weight:600;opacity:.68;letter-spacing:.02em;display:flex;align-items:center;justify-content:space-between}",
-  ".dsc-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}",
-  ".dsc-season-card{display:flex;align-items:center;gap:8px;text-align:left;padding:7px 9px;border-radius:10px;border:1px solid rgba(128,128,128,.20);background:transparent;color:inherit;cursor:pointer;transition:background .14s ease,border-color .14s ease,transform .1s ease}",
+  ".dsc-pop__meta{font-size:11.5px;opacity:.76;margin-bottom:8px;padding:6px 8px;border-radius:8px;background:rgba(128,128,128,.08)}",
+  ".dsc-pop__sec{margin:8px 0 5px;font-size:11px;font-weight:600;opacity:.68;letter-spacing:.02em;display:flex;align-items:center;justify-content:space-between}",
+  ".dsc-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}",
+  ".dsc-season-card{display:flex;align-items:center;gap:8px;text-align:left;padding:6px 8px;border-radius:10px;border:1px solid rgba(128,128,128,.20);background:transparent;color:inherit;cursor:pointer;transition:background .14s ease,border-color .14s ease,transform .1s ease}",
   ".dsc-season-card:hover{background:rgba(128,128,128,.10)}",
   ".dsc-season-card:active{transform:scale(.98)}",
   ".dsc-season-card[data-active='1']{border-color:var(--dsc-card-accent,var(--dsc-accent,#3b82f6));background:color-mix(in srgb,var(--dsc-card-accent,var(--dsc-accent,#3b82f6)) 14%,transparent)}",
-  ".dsc-season-card__ico{flex:none;width:28px;height:28px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--dsc-card-accent,#3b82f6) 14%,transparent);color:var(--dsc-card-accent,#3b82f6)}",
-  ".dsc-season-card__txt{min-width:0;display:flex;flex-direction:column;gap:2px}",
+  ".dsc-season-card__ico{flex:none;width:26px;height:26px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--dsc-card-accent,#3b82f6) 14%,transparent);color:var(--dsc-card-accent,#3b82f6)}",
+  ".dsc-season-card__txt{min-width:0;display:flex;flex-direction:column;gap:1px}",
   ".dsc-season-card__top{display:flex;align-items:baseline;gap:5px}",
   ".dsc-season-card__name{font-size:12.5px;font-weight:650;line-height:1.15}",
   ".dsc-season-card__mo{font-size:10.5px;opacity:.62;line-height:1}",
   ".dsc-season-card__sub{font-size:11px;opacity:.72;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
-  ".dsc-chip{display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:5px 7px;border-radius:8px;border:1px solid rgba(128,128,128,.22);background:transparent;color:inherit;font:12px/1.2 inherit;cursor:pointer;transition:background .12s ease,border-color .12s ease}",
+  ".dsc-chip{display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:4px 7px;border-radius:8px;border:1px solid rgba(128,128,128,.22);background:transparent;color:inherit;font:12px/1.2 inherit;cursor:pointer;transition:background .12s ease,border-color .12s ease}",
   ".dsc-chip:hover{background:rgba(128,128,128,.12)}",
   ".dsc-chip[data-active='1']{border-color:var(--dsc-accent,#3b82f6);background:color-mix(in srgb,var(--dsc-accent,#3b82f6) 16%,transparent);font-weight:600}",
-  ".dsc-chip--full{grid-column:1/-1;padding:6px 8px}",
-  ".dsc-switches{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 8px;margin-top:9px}",
+  ".dsc-chip--full{grid-column:1/-1;padding:5px 8px}",
+  ".dsc-switches{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 8px;margin-top:8px}",
   ".dsc-switches label{display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px}",
-  ".dsc-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}",
+  ".dsc-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px}",
   ".dsc-seg{display:inline-flex;border:1px solid rgba(128,128,128,.24);border-radius:8px;overflow:hidden}",
   ".dsc-seg--5{width:100%;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin-top:4px}",
-  ".dsc-seg button{border:0;background:transparent;color:inherit;padding:5px 7px;font:11.5px/1.2 inherit;cursor:pointer;transition:background .12s ease}",
+  ".dsc-seg button{border:0;background:transparent;color:inherit;padding:4px 7px;font:11.5px/1.2 inherit;cursor:pointer;transition:background .12s ease}",
   ".dsc-seg button:hover{background:rgba(128,128,128,.10)}",
   ".dsc-seg button[data-active='1']{background:color-mix(in srgb,var(--dsc-accent,#3b82f6) 22%,transparent);font-weight:650}",
-  ".dsc-foot{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:12px;padding-top:8px;border-top:1px solid rgba(128,128,128,.16)}",
+  ".dsc-foot{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:10px;padding-top:7px;border-top:1px solid rgba(128,128,128,.16)}",
   ".dsc-btn{padding:4px 9px;border-radius:7px;border:1px solid rgba(128,128,128,.28);background:transparent;color:inherit;font:12px/1.3 inherit;cursor:pointer}",
   ".dsc-btn:hover{background:rgba(128,128,128,.12)}",
-  ".dsc-tip{font-size:11px;opacity:.6;margin-top:6px}",
+  ".dsc-tip{font-size:11px;opacity:.6;margin-top:5px}",
 ].join("\n");
 
 export function installStyles(doc) {
@@ -123,6 +123,71 @@ export function findComposerCard(anchorEl) {
     depth += 1;
   }
   return fallback;
+}
+
+/**
+ * 视口自适配弹窗定位：
+ *   - 常规底部输入框：向上完整展开（above）；
+ *   - 靠顶输入框：向下完整展开（below）；
+ *   - 新会话居中输入框：优先在右侧/左侧展开，既不被顶边裁切，也不遮挡输入框实时预览；
+ *   - 极端窄/矮窗口：严格钳制在视口上下左右 12px 安全边界内并启用内部滚动。
+ */
+export function computePopoverPlacement(anchorRect, popSize, viewport) {
+  const winW = (viewport && viewport.width) || 1200;
+  const winH = (viewport && viewport.height) || 800;
+  const margin = 12;
+  const gap = 10;
+  const popW = Math.min((popSize && popSize.width) || 356, Math.max(260, winW - margin * 2));
+  const rawPopH = (popSize && popSize.height) || 580;
+  const maxHeight = Math.max(220, winH - margin * 2);
+  const effectiveH = Math.min(rawPopH, maxHeight);
+
+  const defaultLeft = anchorRect
+    ? anchorRect.right - popW
+    : winW - popW - 24;
+  let left = Math.max(margin, Math.min(winW - popW - margin, defaultLeft));
+  let top;
+  let placement = "above";
+
+  if (!anchorRect) {
+    top = Math.max(margin, winH - effectiveH - 80);
+  } else {
+    const spaceAbove = anchorRect.top - gap - margin;
+    const spaceBelow = winH - anchorRect.bottom - gap - margin;
+
+    if (spaceAbove >= effectiveH) {
+      top = anchorRect.top - gap - effectiveH;
+      placement = "above";
+    } else if (spaceBelow >= effectiveH) {
+      top = anchorRect.bottom + gap;
+      placement = "below";
+    } else {
+      const spaceRight = winW - anchorRect.right - gap - margin;
+      const spaceLeft = anchorRect.left - gap - margin;
+      if (spaceRight >= popW) {
+        left = anchorRect.right + gap;
+        top = anchorRect.top - effectiveH * 0.5;
+        placement = "right";
+      } else if (spaceLeft >= popW) {
+        left = anchorRect.left - gap - popW;
+        top = anchorRect.top - effectiveH * 0.5;
+        placement = "left";
+      } else {
+        top = anchorRect.top - gap - effectiveH;
+        placement = "clamped";
+      }
+    }
+  }
+
+  top = Math.max(margin, Math.min(winH - effectiveH - margin, Math.round(top)));
+  left = Math.max(margin, Math.min(winW - popW - margin, Math.round(left)));
+
+  return {
+    left,
+    top,
+    maxHeight: Math.round(maxHeight),
+    placement,
+  };
 }
 
 export function createSeasonalClient(React, ReactDOM) {
@@ -203,16 +268,67 @@ export function createSeasonalClient(React, ReactDOM) {
   }
 
   function SeasonalPopover(props) {
-    const { anchorRect, settings, state, theme, isDark, onChange, onBurst, onReset, onClose } = props;
+    const { anchorRect, anchorRef, settings, state, theme, isDark, onChange, onBurst, onReset, onClose } = props;
     const accent = isDark ? theme.accentDark : theme.accentLight;
     const curProf = intensityProfile(settings.intensity);
+    const curPerf = perfProfile(settings.perfMode);
     const popRef = React.useRef(null);
+    const useIsoLayoutEffect = React.useLayoutEffect || React.useEffect;
+
+    const [layoutBox, setLayoutBox] = React.useState(function () {
+      const vp = {
+        width: typeof window !== "undefined" ? window.innerWidth : 1200,
+        height: typeof window !== "undefined" ? window.innerHeight : 800,
+      };
+      return computePopoverPlacement(anchorRect, { width: 356, height: 580 }, vp);
+    });
+
+    useIsoLayoutEffect(function () {
+      function syncPosition() {
+        const vp = {
+          width: typeof window !== "undefined" ? window.innerWidth : 1200,
+          height: typeof window !== "undefined" ? window.innerHeight : 800,
+        };
+        const liveRect =
+          anchorRef && anchorRef.current && typeof anchorRef.current.getBoundingClientRect === "function"
+            ? anchorRef.current.getBoundingClientRect()
+            : anchorRect;
+        const el = popRef.current;
+        const popSize = el
+          ? {
+              width: el.offsetWidth || 356,
+              height: Math.min(el.scrollHeight || el.offsetHeight || 580, Math.max(220, vp.height - 24)),
+            }
+          : { width: 356, height: 580 };
+        const next = computePopoverPlacement(liveRect, popSize, vp);
+        setLayoutBox(function (prev) {
+          if (
+            prev.left === next.left &&
+            prev.top === next.top &&
+            prev.maxHeight === next.maxHeight &&
+            prev.placement === next.placement
+          ) {
+            return prev;
+          }
+          return next;
+        });
+      }
+      syncPosition();
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("resize", syncPosition);
+        return function () { window.removeEventListener("resize", syncPosition); };
+      }
+      return undefined;
+    }, [anchorRect, anchorRef]);
 
     React.useEffect(function () {
       function onKey(e) {
         if (e.key === "Escape") onClose();
       }
       function onDocClick(e) {
+        if (anchorRef && anchorRef.current && anchorRef.current.contains(e.target)) {
+          return;
+        }
         if (popRef.current && !popRef.current.contains(e.target)) {
           onClose();
         }
@@ -226,17 +342,7 @@ export function createSeasonalClient(React, ReactDOM) {
         document.removeEventListener("keydown", onKey);
         document.removeEventListener("mousedown", onDocClick);
       };
-    }, [onClose]);
-
-    const winW = typeof window !== "undefined" ? window.innerWidth : 1200;
-    const winH = typeof window !== "undefined" ? window.innerHeight : 800;
-    const popW = 356;
-    const left = anchorRect
-      ? Math.max(12, Math.min(winW - popW - 12, anchorRect.right - popW))
-      : Math.max(12, winW - popW - 24);
-    const bottom = anchorRect
-      ? Math.max(16, winH - anchorRect.top + 10)
-      : 96;
+    }, [onClose, anchorRef]);
 
     const seasonCards = SEASON_IDS.map(function (id) {
       const t = THEMES[id];
@@ -315,10 +421,12 @@ export function createSeasonalClient(React, ReactDOM) {
         ref: popRef,
         className: "dsc-popover",
         role: "dialog",
+        "data-placement": layoutBox.placement,
         "aria-label": "四季与节日输入框彩蛋设置",
         style: {
-          left: left + "px",
-          bottom: bottom + "px",
+          left: layoutBox.left + "px",
+          top: layoutBox.top + "px",
+          maxHeight: layoutBox.maxHeight + "px",
           "--dsc-accent": accent,
         },
       },
@@ -368,6 +476,24 @@ export function createSeasonalClient(React, ReactDOM) {
         React.createElement("span", null, curProf.label + " · " + curProf.mult + "×")
       ),
       React.createElement("div", { className: "dsc-seg dsc-seg--5" }, intensityButtons),
+      React.createElement(
+        "div",
+        { className: "dsc-row" },
+        React.createElement("span", null, "渲染性能（" + curPerf.hint + "）"),
+        React.createElement(
+          "div",
+          { className: "dsc-seg" },
+          PERF_MODES.map(function (pm) {
+            return React.createElement("button", {
+              key: pm.id,
+              type: "button",
+              title: pm.hint,
+              "data-active": settings.perfMode === pm.id ? "1" : "0",
+              onClick: function () { onChange({ perfMode: pm.id }); },
+            }, pm.label);
+          })
+        )
+      ),
       React.createElement(
         "div",
         { className: "dsc-row" },
@@ -600,6 +726,7 @@ export function createSeasonalClient(React, ReactDOM) {
       open
         ? React.createElement(SeasonalPopover, {
             anchorRect: anchorRect,
+            anchorRef: anchorRef,
             settings: settings,
             state: state,
             theme: theme,
@@ -658,6 +785,7 @@ export function createSeasonalClient(React, ReactDOM) {
       FESTIVAL_IDS,
       DEFAULT_SETTINGS,
       INTENSITY_LEVELS,
+      PERF_MODES,
       SETTINGS_KEY,
       SETTINGS_EVENT,
       getSolarYmd,
@@ -671,6 +799,8 @@ export function createSeasonalClient(React, ReactDOM) {
       readSettings,
       writeSettings,
       intensityProfile,
+      perfProfile,
+      computePopoverPlacement,
       installStyles,
       detectDarkTheme,
       findComposerCard,

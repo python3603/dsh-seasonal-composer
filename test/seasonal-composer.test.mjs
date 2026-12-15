@@ -13,8 +13,9 @@ import {
   resolveActiveState,
 } from "../src/calendar.mjs";
 import { THEMES, SEASON_IDS, FESTIVAL_IDS } from "../src/themes.mjs";
-import { DEFAULT_SETTINGS, INTENSITY_LEVELS, normalizeSettings, intensityProfile } from "../src/settings.mjs";
+import { DEFAULT_SETTINGS, INTENSITY_LEVELS, PERF_MODES, normalizeSettings, intensityProfile, perfProfile } from "../src/settings.mjs";
 import { createSeasonalRenderer } from "../src/renderer.mjs";
+import { computePopoverPlacement } from "../src/client-main.mjs";
 import hostPlugin from "../lib/index.js";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -180,6 +181,8 @@ test("Canvas 渲染器挂载、打字/发送迸发与 dispose 100% 清理还原"
   assert.equal(children.length, 1);
   assert.equal(children[0].attrs["data-dsc-part"], "canvas");
   assert.equal(children[0].style.pointerEvents, "none");
+  assert.equal(children[0].style.transform, "translateZ(0)");
+  assert.equal(children[0].style.willChange, "transform");
   assert.equal(card.style.position, "relative");
 
   const before = r.getStats().particleCount;
@@ -192,6 +195,120 @@ test("Canvas 渲染器挂载、打字/发送迸发与 dispose 100% 清理还原"
   assert.equal(card.style.position, "", "dispose 必须还原 position");
   assert.equal(card.style.boxShadow, "0 2px 4px rgba(0,0,0,.1)", "dispose 必须还原 boxShadow");
   assert.equal(listeners.size, 0, "dispose 必须清理 visibilitychange 监听");
+});
+
+test("高性能引擎回归：零 shadowBlur 热路径、165Hz 屏幕自动限帧与 3 档性能配置", () => {
+  assert.equal(PERF_MODES.length, 3);
+  assert.equal(DEFAULT_SETTINGS.perfMode, "balanced");
+  assert.equal(perfProfile("eco").fps, 30);
+  assert.equal(perfProfile("balanced").fps, 60);
+  assert.equal(perfProfile("ultra").fps, 120);
+  assert.equal(normalizeSettings({ perfMode: "invalid" }).perfMode, "balanced");
+
+  const rendererSrc = fs.readFileSync(path.join(rootDir, "src", "renderer.mjs"), "utf8");
+  assert.equal(/\.shadowBlur\s*=/.test(rendererSrc), false, "渲染热路径严禁使用高开销 ctx.shadowBlur");
+
+  // 模拟 165Hz 高刷屏连续 1 秒回调（165 次 rAF），验证均衡档稳定限帧在 ~60fps
+  let pendingRaf = null;
+  let rafId = 0;
+  const mockCtx = {
+    setTransform() {}, clearRect() {}, save() {}, restore() {}, drawImage() {},
+    translate() {}, rotate() {}, scale() {}, beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+    arc() {}, ellipse() {}, rect() {}, fill() {}, stroke() {}, fillRect() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+    createRadialGradient: () => ({ addColorStop() {} }),
+  };
+  const win = {
+    devicePixelRatio: 2,
+    getComputedStyle: () => ({ position: "relative", borderTopLeftRadius: "16px" }),
+    requestAnimationFrame(cb) { pendingRaf = cb; return ++rafId; },
+    cancelAnimationFrame() { pendingRaf = null; },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const doc = {
+    hidden: false,
+    hasFocus: () => true,
+    defaultView: win,
+    createElement: () => ({ style: {}, setAttribute() {}, getContext: () => mockCtx }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const card = {
+    ownerDocument: doc,
+    clientWidth: 680,
+    clientHeight: 110,
+    style: { position: "relative", boxShadow: "", borderColor: "" },
+    getBoundingClientRect: () => ({ width: 680, height: 110 }),
+    appendChild() {},
+    removeChild() {},
+  };
+
+  const r = createSeasonalRenderer(card, {
+    theme: THEMES.winter,
+    settings: { ...DEFAULT_SETTINGS, intensity: "festive", perfMode: "balanced" },
+    isDark: true,
+  });
+  assert.equal(r.getStats().dpr, 1.5, "均衡档在高分屏应将 DPR 上限钳制在 1.5");
+
+  for (let i = 0; i < 165; i += 1) {
+    if (pendingRaf) {
+      const fn = pendingRaf;
+      pendingRaf = null;
+      fn(1000 + i * (1000 / 165));
+    }
+  }
+  const frames60 = r.getStats().renderedFrames;
+  assert.ok(frames60 >= 50 && frames60 <= 68, `165Hz 下均衡档 1s 渲染帧数应在 50~68，实得 ${frames60}`);
+
+  r.update({ settings: { ...DEFAULT_SETTINGS, intensity: "festive", perfMode: "eco" } });
+  assert.equal(r.getStats().dpr, 1, "省电档 DPR 上限应为 1");
+  r.dispose();
+});
+
+test("设置弹窗视口自适配定位：新会话居中输入框绝不被顶边裁切", () => {
+  const pop = { width: 356, height: 580 };
+
+  // 1. 常规会话底部输入框（1600×952）：完整向上展开
+  const bottomChat = computePopoverPlacement(
+    { left: 960, right: 1040, top: 880, bottom: 906 },
+    pop,
+    { width: 1600, height: 952 }
+  );
+  assert.equal(bottomChat.placement, "above");
+  assert.ok(bottomChat.top >= 12);
+  assert.ok(bottomChat.top + pop.height <= 952 - 12);
+
+  // 2. 新会话居中输入框（1600×952，输入框在屏幕中部）：自动向右侧展开，绝不顶出屏幕
+  const centeredNewChat = computePopoverPlacement(
+    { left: 960, right: 1040, top: 530, bottom: 556 },
+    pop,
+    { width: 1600, height: 952 }
+  );
+  assert.equal(centeredNewChat.placement, "right");
+  assert.ok(centeredNewChat.top >= 12, "顶部绝不能被裁切");
+  assert.ok(centeredNewChat.top + pop.height <= 952 - 12, "底部绝不能被裁切");
+  assert.ok(centeredNewChat.left >= 1040, "向右展开不应遮挡居中输入框主体");
+
+  // 3. 较窄窗口居中输入框（860×720，右侧空间不够，自动向左展开）
+  const narrowCentered = computePopoverPlacement(
+    { left: 520, right: 600, top: 410, bottom: 436 },
+    pop,
+    { width: 860, height: 720 }
+  );
+  assert.equal(narrowCentered.placement, "left");
+  assert.ok(narrowCentered.top >= 12 && narrowCentered.top + pop.height <= 720 - 12);
+
+  // 4. 极矮小窗口（640×520）：强制安全钳制 + maxHeight 内部滚动
+  const tinyWin = computePopoverPlacement(
+    { left: 340, right: 420, top: 300, bottom: 326 },
+    pop,
+    { width: 640, height: 520 }
+  );
+  assert.equal(tinyWin.placement, "clamped");
+  assert.equal(tinyWin.top, 12);
+  assert.equal(tinyWin.maxHeight, 496);
 });
 
 test("DSH 0.3.0-rc.1 兼容契约：package.json、宿主静态审计与 client.js 加载器验证", () => {

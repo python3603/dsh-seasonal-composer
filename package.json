@@ -1,6 +1,6 @@
 {
   "name": "dsh-seasonal-composer",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "DeepSeek Harness 输入框四季与节日彩蛋插件：按气象学四季（MAM/JJA/SON/DJF）自动变换，并支持春节、圣诞、元宵、中秋、端午、七夕、元旦、国庆、万圣节等专属特效与打字互动。",
   "keywords": [
     "dsh",

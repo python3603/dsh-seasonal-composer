@@ -101,10 +101,12 @@ Scale particle density, size, burst magnitude, rim decoration fullness, and bord
 | **Festive (`盛典`)** | `2.85×` | Maximum holiday energy with lively fireworks & lights |
 
 - **Typing & Send Reactivity**: Subtle upward breeze on keystrokes and a celebratory themed burst when sending messages.
-- **Quick Popover (`Alt + Shift + S`)**: Mounted cleanly in `conversation.input.right` with bespoke inline SVG season icons, 2×2 season cards, 10 festival buttons, hemisphere switch, individual toggles, and a one-click burst test button.
-- **Non-Intrusive & Compatible**:
-  - `pointer-events: none` canvas overlay never intercepts clicks or typing;
-  - Adapts to DSH dark/light themes, honors `prefers-reduced-motion`, pauses automatically when `document.hidden`, and restores original DOM state cleanly on unmount/HMR;
+- **Viewport-Aware Popover (`Alt + Shift + S`)**: Mounted cleanly in `conversation.input.right` with bespoke inline SVG season icons, 2×2 season cards, 10 festival buttons, 3 performance modes, hemisphere switch, individual toggles, and a one-click burst test button; automatically shifts beside centered new-session composers so nothing clips off-screen.
+- **High-Performance & Non-Intrusive**:
+  - Pre-baked offscreen sprite cache replaces all per-frame `ctx.shadowBlur` and per-particle radial gradients;
+  - Built-in 3 rendering performance tiers (`Eco 30fps · 1×` / `Balanced 60fps · 1.5×` [default] / `Ultra 120fps · 2×`) with high-refresh throttling, automatic low-FPS mode on window blur, and full pause when `document.hidden`;
+  - GPU-isolated `<canvas>` (`pointer-events: none`) avoids invalidating parent frosted-glass layers and never intercepts clicks or typing;
+  - Adapts to DSH dark/light themes, honors `prefers-reduced-motion`, and restores original DOM state cleanly on unmount/HMR;
   - Pure ESM (`type: "module"`), **zero runtime dependencies**, injects only `["slots"]`, compatible with DSH `0.2.x` and `0.3.x`.
 
 ---
@@ -119,7 +121,7 @@ dsh plugin add dsh-seasonal-composer
 
 > Note: pnpm skips versions published within the last 24 hours by default. To install a newly published release right away, pin the exact version:
 > ```bash
-> dsh plugin add dsh-seasonal-composer@1.1.0
+> dsh plugin add dsh-seasonal-composer@1.2.0
 > ```
 
 ### Via GitHub

@@ -1,17 +1,18 @@
 /**
- * 高清 Canvas 2D 四季与节日特效渲染引擎
+ * 高性能 Canvas 2D 四季与节日特效渲染引擎
  *
  * 设计纪律：
- *   1. 仅包裹输入框卡片周围（上方留出漂浮彩蛋空域，绝不铺满全屏抢 GPU）。
- *   2. pointer-events: none，不拦截任何鼠标点击、选区或输入法事件。
- *   3. 动态范围覆盖 5 档（微光 0.35× ～ 盛典 2.85×）：同步调节粒子密度、尺寸、辉光、烟花层次与顶边装饰丰度。
- *   4. 标签页不可见自动暂停 rAF；支持 prefers-reduced-motion 柔化；dispose() 100% 清理。
+ *   1. 零逐帧 ctx.shadowBlur 与零逐帧径向渐变分配：所有发光粒子/星芒/雪花/烟花/灯笼晕光均通过离屏精灵缓存一次烘焙，逐帧仅 drawImage。
+ *   2. 高刷屏自适应限帧：按 perfMode（省电 30fps / 均衡 60fps / 高刷 120fps）节流 rAF，失焦自动降频，页面隐藏彻底停帧。
+ *   3. GPU 独立合成层隔离（translateZ(0) + will-change: transform + contain: layout style paint），避免牵连父级毛玻璃背景重绘。
+ *   4. ResizeObserver 经 rAF 合并防抖，杜绝 ResizeObserver loop；pointer-events: none；dispose() 100% 清理还原。
  */
-import { intensityProfile } from "./settings.mjs";
+import { intensityProfile, perfProfile } from "./settings.mjs";
 
 const TOP_PAD = 74;
 const SIDE_PAD = 26;
 const BOTTOM_PAD = 18;
+const SPRITE_CACHE_LIMIT = 96;
 
 function rand(min, max) {
   return min + Math.random() * (max - min);
@@ -25,7 +26,201 @@ function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-/* ──────────────── 矢量粒子绘制函数 ──────────────── */
+/* ──────────────── 离屏精灵缓存（彻底替代逐帧 shadowBlur 与渐变分配） ──────────────── */
+
+function createSpriteCache(doc) {
+  const map = new Map();
+
+  function getOrBake(key, logicalSize, dpr, baker) {
+    const existing = map.get(key);
+    if (existing) return existing;
+    if (!doc || typeof doc.createElement !== "function") return null;
+
+    const c = doc.createElement("canvas");
+    if (!c || typeof c.getContext !== "function") return null;
+    const scale = clamp(dpr || 1, 1, 2);
+    const px = Math.max(16, Math.ceil(logicalSize * scale));
+    c.width = px;
+    c.height = px;
+    const sctx = c.getContext("2d");
+    if (!sctx) return null;
+
+    if (typeof sctx.setTransform === "function") {
+      sctx.setTransform(scale, 0, 0, scale, 0, 0);
+    }
+    const half = logicalSize / 2;
+    sctx.translate(half, half);
+    baker(sctx, half);
+
+    if (map.size >= SPRITE_CACHE_LIMIT) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    const entry = { canvas: c, size: logicalSize };
+    map.set(key, entry);
+    return entry;
+  }
+
+  return {
+    getSnowflake(color, isDark, dpr) {
+      return getOrBake("sf|" + color + "|" + (isDark ? 1 : 0), 36, dpr, (sctx, half) => {
+        const r = half * 0.62;
+        const g = sctx.createRadialGradient(0, 0, 0, 0, 0, half * 0.96);
+        if (isDark) {
+          g.addColorStop(0, "rgba(224, 242, 254, 0.42)");
+          g.addColorStop(0.55, "rgba(186, 230, 253, 0.14)");
+          g.addColorStop(1, "rgba(186, 230, 253, 0)");
+        } else {
+          g.addColorStop(0, "rgba(59, 130, 246, 0.22)");
+          g.addColorStop(0.6, "rgba(147, 197, 253, 0.08)");
+          g.addColorStop(1, "rgba(147, 197, 253, 0)");
+        }
+        sctx.fillStyle = g;
+        sctx.beginPath();
+        sctx.arc(0, 0, half * 0.96, 0, Math.PI * 2);
+        sctx.fill();
+
+        sctx.strokeStyle = color;
+        sctx.lineWidth = Math.max(1.15, r * 0.17);
+        sctx.lineCap = "round";
+        sctx.beginPath();
+        for (let i = 0; i < 6; i += 1) {
+          const a = (i * Math.PI) / 3;
+          const ca = Math.cos(a);
+          const sa = Math.sin(a);
+          sctx.moveTo(0, 0);
+          sctx.lineTo(ca * r, sa * r);
+          const bx = ca * r * 0.56;
+          const by = sa * r * 0.56;
+          const bl = r * 0.32;
+          sctx.moveTo(bx, by);
+          sctx.lineTo(bx + Math.cos(a + 0.55) * bl, by + Math.sin(a + 0.55) * bl);
+          sctx.moveTo(bx, by);
+          sctx.lineTo(bx + Math.cos(a - 0.55) * bl, by + Math.sin(a - 0.55) * bl);
+        }
+        sctx.stroke();
+      });
+    },
+
+    getSnowdot(color, isDark, dpr) {
+      return getOrBake("sd|" + color + "|" + (isDark ? 1 : 0), 28, dpr, (sctx, half) => {
+        const g = sctx.createRadialGradient(0, 0, 0, 0, 0, half * 0.95);
+        g.addColorStop(0, isDark ? "#ffffff" : color);
+        g.addColorStop(0.52, color);
+        g.addColorStop(1, "rgba(255,255,255,0)");
+        sctx.fillStyle = g;
+        sctx.beginPath();
+        sctx.arc(0, 0, half * 0.95, 0, Math.PI * 2);
+        sctx.fill();
+      });
+    },
+
+    getFirefly(color, dpr) {
+      return getOrBake("ff|" + color, 40, dpr, (sctx, half) => {
+        const g = sctx.createRadialGradient(0, 0, 0, 0, 0, half * 0.96);
+        g.addColorStop(0, "#ffffff");
+        g.addColorStop(0.26, color);
+        g.addColorStop(0.62, "rgba(253, 224, 71, 0.22)");
+        g.addColorStop(1, "rgba(255,255,255,0)");
+        sctx.fillStyle = g;
+        sctx.beginPath();
+        sctx.arc(0, 0, half * 0.96, 0, Math.PI * 2);
+        sctx.fill();
+      });
+    },
+
+    getSparkle(color, dpr) {
+      return getOrBake("sp|" + color, 32, dpr, (sctx, half) => {
+        const g = sctx.createRadialGradient(0, 0, 0, 0, 0, half * 0.92);
+        g.addColorStop(0, color);
+        g.addColorStop(0.35, color);
+        g.addColorStop(1, "rgba(255,255,255,0)");
+        sctx.save();
+        sctx.globalAlpha = 0.42;
+        sctx.fillStyle = g;
+        sctx.beginPath();
+        sctx.arc(0, 0, half * 0.92, 0, Math.PI * 2);
+        sctx.fill();
+        sctx.restore();
+
+        const s = half * 0.68;
+        sctx.fillStyle = color;
+        sctx.beginPath();
+        sctx.moveTo(0, -s);
+        sctx.quadraticCurveTo(0, 0, s, 0);
+        sctx.quadraticCurveTo(0, 0, 0, s);
+        sctx.quadraticCurveTo(0, 0, -s, 0);
+        sctx.quadraticCurveTo(0, 0, 0, -s);
+        sctx.closePath();
+        sctx.fill();
+      });
+    },
+
+    getHeart(color, dpr) {
+      return getOrBake("ht|" + color, 32, dpr, (sctx, half) => {
+        const g = sctx.createRadialGradient(0, 0, 0, 0, 0, half * 0.9);
+        g.addColorStop(0, color);
+        g.addColorStop(1, "rgba(255,255,255,0)");
+        sctx.save();
+        sctx.globalAlpha = 0.32;
+        sctx.fillStyle = g;
+        sctx.beginPath();
+        sctx.arc(0, 0, half * 0.9, 0, Math.PI * 2);
+        sctx.fill();
+        sctx.restore();
+
+        const s = half * 0.56;
+        sctx.fillStyle = color;
+        sctx.beginPath();
+        sctx.moveTo(0, s * 0.85);
+        sctx.bezierCurveTo(-s * 1.2, s * 0.1, -s * 1.05, -s * 0.85, 0, -s * 0.25);
+        sctx.bezierCurveTo(s * 1.05, -s * 0.85, s * 1.2, s * 0.1, 0, s * 0.85);
+        sctx.closePath();
+        sctx.fill();
+      });
+    },
+
+    getFireworkOrb(color, dpr) {
+      return getOrBake("fw|" + color, 26, dpr, (sctx, half) => {
+        const g = sctx.createRadialGradient(0, 0, 0, 0, 0, half * 0.95);
+        g.addColorStop(0, "#ffffff");
+        g.addColorStop(0.28, color);
+        g.addColorStop(0.62, color);
+        g.addColorStop(1, "rgba(255,255,255,0)");
+        sctx.fillStyle = g;
+        sctx.beginPath();
+        sctx.arc(0, 0, half * 0.95, 0, Math.PI * 2);
+        sctx.fill();
+      });
+    },
+
+    getRadialHalo(tag, innerColor, midColor, outerColor, dpr) {
+      return getOrBake("hl|" + tag, 48, dpr, (sctx, half) => {
+        const g = sctx.createRadialGradient(0, 0, 0, 0, 0, half * 0.96);
+        g.addColorStop(0, innerColor);
+        if (midColor) g.addColorStop(0.5, midColor);
+        g.addColorStop(1, outerColor);
+        sctx.fillStyle = g;
+        sctx.beginPath();
+        sctx.arc(0, 0, half * 0.96, 0, Math.PI * 2);
+        sctx.fill();
+      });
+    },
+
+    clear() {
+      map.clear();
+    },
+  };
+}
+
+function blitSprite(ctx, sprite, x, y, drawSize) {
+  if (!sprite || typeof ctx.drawImage !== "function") return false;
+  const half = drawSize / 2;
+  ctx.drawImage(sprite.canvas, x - half, y - half, drawSize, drawSize);
+  return true;
+}
+
+/* ──────────────── 矢量粒子绘制函数（零 shadowBlur 热路径） ──────────────── */
 
 function drawPetal(ctx, p) {
   const s = p.size;
@@ -45,18 +240,13 @@ function drawPetal(ctx, p) {
   ctx.fill();
 }
 
-function drawSnowflake(ctx, p, isDark, glowBoost) {
+function drawSnowflake(ctx, p, isDark, glowBoost, sprites, dpr) {
+  const drawSize = p.size * 2.15 * Math.min(1.22, 0.9 + 0.14 * glowBoost);
+  if (blitSprite(ctx, sprites.getSnowflake(p.color, isDark, dpr), 0, 0, drawSize)) return;
   const r = p.size * 0.68;
   ctx.strokeStyle = p.color;
   ctx.lineWidth = Math.max(0.85, r * 0.17);
   ctx.lineCap = "round";
-  if (!isDark) {
-    ctx.shadowColor = "rgba(59, 130, 246, 0.32)";
-    ctx.shadowBlur = 3 * glowBoost;
-  } else {
-    ctx.shadowColor = "rgba(224, 242, 254, 0.78)";
-    ctx.shadowBlur = 4.5 * glowBoost;
-  }
   ctx.beginPath();
   for (let i = 0; i < 6; i += 1) {
     const a = (i * Math.PI) / 3;
@@ -75,15 +265,12 @@ function drawSnowflake(ctx, p, isDark, glowBoost) {
   ctx.stroke();
 }
 
-function drawSnowdot(ctx, p, isDark) {
-  const r = p.size * 0.38;
-  const g = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 1.9);
-  g.addColorStop(0, isDark ? "#ffffff" : p.color);
-  g.addColorStop(0.55, p.color);
-  g.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.fillStyle = g;
+function drawSnowdot(ctx, p, isDark, sprites, dpr) {
+  const drawSize = p.size * 1.5;
+  if (blitSprite(ctx, sprites.getSnowdot(p.color, isDark, dpr), 0, 0, drawSize)) return;
+  ctx.fillStyle = isDark ? "#ffffff" : p.color;
   ctx.beginPath();
-  ctx.arc(0, 0, r * 1.9, 0, Math.PI * 2);
+  ctx.arc(0, 0, p.size * 0.38, 0, Math.PI * 2);
   ctx.fill();
 }
 
@@ -134,17 +321,14 @@ function drawGinkgo(ctx, p) {
   ctx.fill();
 }
 
-function drawFirefly(ctx, p, glowBoost) {
+function drawFirefly(ctx, p, glowBoost, sprites, dpr) {
   const pulse = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(p.phase * 3.2));
   const r = p.size * (0.72 + 0.42 * pulse) * Math.min(1.35, 0.85 + 0.2 * glowBoost);
   ctx.globalAlpha *= pulse;
-  const g = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 2.8);
-  g.addColorStop(0, "#ffffff");
-  g.addColorStop(0.28, p.color);
-  g.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.fillStyle = g;
+  if (blitSprite(ctx, sprites.getFirefly(p.color, dpr), 0, 0, r * 5.6)) return;
+  ctx.fillStyle = p.color;
   ctx.beginPath();
-  ctx.arc(0, 0, r * 2.8, 0, Math.PI * 2);
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
   ctx.fill();
 }
 
@@ -161,11 +345,10 @@ function drawBubble(ctx, p) {
   ctx.fill();
 }
 
-function drawSparkle(ctx, p, glowBoost) {
-  const s = p.size * 0.75 * (0.65 + 0.35 * Math.sin(p.phase * 4));
+function drawSparkle(ctx, p, glowBoost, sprites, dpr) {
+  const s = p.size * 0.78 * (0.65 + 0.35 * Math.sin(p.phase * 4)) * Math.min(1.25, 0.92 + 0.14 * glowBoost);
+  if (blitSprite(ctx, sprites.getSparkle(p.color, dpr), 0, 0, s * 3.0)) return;
   ctx.fillStyle = p.color;
-  ctx.shadowColor = p.color;
-  ctx.shadowBlur = 4 * glowBoost;
   ctx.beginPath();
   ctx.moveTo(0, -s);
   ctx.quadraticCurveTo(0, 0, s, 0);
@@ -179,9 +362,12 @@ function drawSparkle(ctx, p, glowBoost) {
 function drawGoldFoil(ctx, p, glowBoost) {
   const w = p.size * 0.88;
   const h = p.size * 0.46 * (0.3 + 0.7 * Math.abs(Math.cos(p.phase * 2.5)));
+  const pad = Math.min(2.4, 1.1 * glowBoost);
+  const prevA = ctx.globalAlpha;
+  ctx.globalAlpha = prevA * 0.28;
   ctx.fillStyle = p.color;
-  ctx.shadowColor = p.color;
-  ctx.shadowBlur = 3 * glowBoost;
+  ctx.fillRect(-w / 2 - pad, -h / 2 - pad * 0.6, w + pad * 2, h + pad * 1.2);
+  ctx.globalAlpha = prevA;
   ctx.fillRect(-w / 2, -h / 2, w, h);
 }
 
@@ -194,15 +380,12 @@ function drawConfetti(ctx, p) {
   ctx.fill();
 }
 
-function drawSkyLantern(ctx, p, glowBoost) {
+function drawSkyLantern(ctx, p, glowBoost, sprites, dpr) {
   const s = p.size * 0.7;
-  const g = ctx.createRadialGradient(0, s * 0.15, 0, 0, s * 0.15, s * 2.1 * Math.min(1.3, glowBoost));
-  g.addColorStop(0, "rgba(253, 224, 71, 0.65)");
-  g.addColorStop(1, "rgba(251, 146, 60, 0)");
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.arc(0, s * 0.15, s * 2.1 * Math.min(1.3, glowBoost), 0, Math.PI * 2);
-  ctx.fill();
+  const haloSize = s * 4.2 * Math.min(1.3, glowBoost);
+  const halo = sprites.getRadialHalo("sky", "rgba(253, 224, 71, 0.62)", "rgba(251, 146, 60, 0.22)", "rgba(251, 146, 60, 0)", dpr);
+  blitSprite(ctx, halo, 0, s * 0.15, haloSize);
+
   ctx.fillStyle = p.color;
   ctx.beginPath();
   ctx.moveTo(-s * 0.58, -s * 0.68);
@@ -243,11 +426,11 @@ function drawBamboo(ctx, p) {
   ctx.fill();
 }
 
-function drawHeart(ctx, p, glowBoost) {
+function drawHeart(ctx, p, glowBoost, sprites, dpr) {
+  const drawSize = p.size * 1.95 * Math.min(1.22, 0.9 + 0.14 * glowBoost);
+  if (blitSprite(ctx, sprites.getHeart(p.color, dpr), 0, 0, drawSize)) return;
   const s = p.size * 0.54;
   ctx.fillStyle = p.color;
-  ctx.shadowColor = p.color;
-  ctx.shadowBlur = 4 * glowBoost;
   ctx.beginPath();
   ctx.moveTo(0, s * 0.85);
   ctx.bezierCurveTo(-s * 1.2, s * 0.1, -s * 1.05, -s * 0.85, 0, -s * 0.25);
@@ -289,7 +472,7 @@ function drawGhost(ctx, p) {
   ctx.fill();
 }
 
-function drawParticle(ctx, p, isDark, glowBoost) {
+function drawParticle(ctx, p, isDark, glowBoost, sprites, dpr) {
   ctx.save();
   ctx.translate(p.x, p.y);
   ctx.rotate(p.rot);
@@ -297,51 +480,51 @@ function drawParticle(ctx, p, isDark, glowBoost) {
 
   switch (p.kind) {
     case "petal": drawPetal(ctx, p); break;
-    case "snowflake": drawSnowflake(ctx, p, isDark, glowBoost); break;
-    case "snowdot": drawSnowdot(ctx, p, isDark); break;
+    case "snowflake": drawSnowflake(ctx, p, isDark, glowBoost, sprites, dpr); break;
+    case "snowdot": drawSnowdot(ctx, p, isDark, sprites, dpr); break;
     case "maple": drawMaple(ctx, p); break;
     case "ginkgo": drawGinkgo(ctx, p); break;
-    case "firefly": drawFirefly(ctx, p, glowBoost); break;
+    case "firefly": drawFirefly(ctx, p, glowBoost, sprites, dpr); break;
     case "bubble": drawBubble(ctx, p); break;
     case "gold-foil": drawGoldFoil(ctx, p, glowBoost); break;
     case "confetti": drawConfetti(ctx, p); break;
-    case "sky-lantern": drawSkyLantern(ctx, p, glowBoost); break;
+    case "sky-lantern": drawSkyLantern(ctx, p, glowBoost, sprites, dpr); break;
     case "osmanthus": drawOsmanthus(ctx, p); break;
     case "bamboo": drawBamboo(ctx, p); break;
-    case "heart": drawHeart(ctx, p, glowBoost); break;
+    case "heart": drawHeart(ctx, p, glowBoost, sprites, dpr); break;
     case "bat": drawBat(ctx, p); break;
     case "ghost": drawGhost(ctx, p); break;
     case "ember":
     case "sprout-spark":
     case "sparkle":
     default:
-      drawSparkle(ctx, p, glowBoost);
+      drawSparkle(ctx, p, glowBoost, sprites, dpr);
       break;
   }
   ctx.restore();
 }
 
-/* ──────────────── 顶边特色彩蛋装饰（随强度档位提升丰度） ──────────────── */
+/* ──────────────── 顶边特色彩蛋装饰（零 shadowBlur，复用缓存光晕精灵） ──────────────── */
 
-function drawMiniStar(ctx, x, y, r, color, alpha) {
+function drawMiniStar(ctx, x, y, r, color, alpha, sprites, dpr) {
   ctx.save();
-  ctx.translate(x, y);
   ctx.globalAlpha = alpha;
-  ctx.fillStyle = color;
-  ctx.shadowColor = color;
-  ctx.shadowBlur = 6;
-  ctx.beginPath();
-  ctx.moveTo(0, -r);
-  ctx.quadraticCurveTo(0, 0, r, 0);
-  ctx.quadraticCurveTo(0, 0, 0, r);
-  ctx.quadraticCurveTo(0, 0, -r, 0);
-  ctx.quadraticCurveTo(0, 0, 0, -r);
-  ctx.closePath();
-  ctx.fill();
+  if (!blitSprite(ctx, sprites.getSparkle(color, dpr), x, y, r * 3.1)) {
+    ctx.translate(x, y);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, -r);
+    ctx.quadraticCurveTo(0, 0, r, 0);
+    ctx.quadraticCurveTo(0, 0, 0, r);
+    ctx.quadraticCurveTo(0, 0, -r, 0);
+    ctx.quadraticCurveTo(0, 0, 0, -r);
+    ctx.closePath();
+    ctx.fill();
+  }
   ctx.restore();
 }
 
-function drawChineseLantern(ctx, lx, yTop, scale, time, phase) {
+function drawChineseLantern(ctx, lx, yTop, scale, time, phase, sprites, dpr) {
   const sway = Math.sin(time * 2.0 + phase) * 0.12;
   ctx.save();
   ctx.translate(lx, yTop - 1);
@@ -355,16 +538,9 @@ function drawChineseLantern(ctx, lx, yTop, scale, time, phase) {
   ctx.lineTo(0, -4.5);
   ctx.stroke();
 
-  const lg = ctx.createRadialGradient(0, 2, 0, 0, 2, 19);
-  lg.addColorStop(0, "rgba(251, 191, 36, 0.65)");
-  lg.addColorStop(0.55, "rgba(239, 68, 68, 0.25)");
-  lg.addColorStop(1, "rgba(220, 38, 38, 0)");
-  ctx.fillStyle = lg;
-  ctx.beginPath();
-  ctx.arc(0, 2, 19, 0, Math.PI * 2);
-  ctx.fill();
+  const halo = sprites.getRadialHalo("lantern", "rgba(251, 191, 36, 0.65)", "rgba(239, 68, 68, 0.25)", "rgba(220, 38, 38, 0)", dpr);
+  blitSprite(ctx, halo, 0, 2, 38);
 
-  // 红灯身 + 竖向金骨纹
   ctx.fillStyle = "#dc2626";
   ctx.beginPath();
   ctx.ellipse(0, 2, 7.8, 6.2, 0, 0, Math.PI * 2);
@@ -387,7 +563,7 @@ function drawChineseLantern(ctx, lx, yTop, scale, time, phase) {
   ctx.restore();
 }
 
-function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile) {
+function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile, sprites, dpr) {
   const x0 = SIDE_PAD;
   const x1 = SIDE_PAD + cardW;
   const yTop = TOP_PAD;
@@ -408,10 +584,6 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile) {
       grad.addColorStop(0, "rgba(255, 255, 255, 0.99)");
       grad.addColorStop(1, "rgba(147, 197, 253, 0.62)");
     }
-    ctx.fillStyle = grad;
-    ctx.shadowColor = isDark ? "rgba(186, 230, 253, 0.68)" : "rgba(59, 130, 246, 0.30)";
-    ctx.shadowBlur = 7 * amp;
-
     const mounds = [
       { start: 0.03, end: 0.35, peak: 5.8 * thick },
       { start: 0.39, end: 0.66, peak: 4.5 * thick },
@@ -427,6 +599,11 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile) {
       ctx.quadraticCurveTo(sx + (mid - sx) * 0.45, yTop - m.peak, mid, yTop - m.peak * 0.74);
       ctx.quadraticCurveTo(mid + (ex - mid) * 0.55, yTop - m.peak * 1.08, ex, yTop + 1);
       ctx.closePath();
+      // 轻柔双层冰霜外晕描边（替代高开销 shadowBlur）
+      ctx.strokeStyle = isDark ? "rgba(186, 230, 253, 0.28)" : "rgba(59, 130, 246, 0.16)";
+      ctx.lineWidth = 3.2 * Math.min(1.4, amp);
+      ctx.stroke();
+      ctx.fillStyle = grad;
       ctx.fill();
     }
     if (richLevel) {
@@ -434,7 +611,7 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile) {
       for (let i = 0; i < glintPts.length; i += 1) {
         const gx = x0 + r + (cardW - r * 2) * glintPts[i];
         const pulse = 0.35 + 0.65 * Math.abs(Math.sin(time * 2.2 + i * 2.1));
-        drawMiniStar(ctx, gx, yTop - 4 * thick, festiveLevel ? 4.8 : 3.6, isDark ? "#e0f2fe" : "#38bdf8", pulse);
+        drawMiniStar(ctx, gx, yTop - 4 * thick, festiveLevel ? 4.8 : 3.6, isDark ? "#e0f2fe" : "#38bdf8", pulse, sprites, dpr);
       }
     }
   } else if (theme.rimStyle === "christmas-lights") {
@@ -462,16 +639,11 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile) {
       const by = yTop + (festiveLevel ? 5.8 : 4.5);
       const color = bulbColors[i % bulbColors.length];
       const breathe = 0.5 + 0.5 * Math.sin(time * (festiveLevel ? 3.4 : 2.6) + i * 0.85);
-      const haloR = (festiveLevel ? 15 : richLevel ? 12 : 10);
+      const haloR = festiveLevel ? 15 : richLevel ? 12 : 10;
 
-      const glow = ctx.createRadialGradient(mx, by, 0, mx, by, haloR);
-      glow.addColorStop(0, color);
-      glow.addColorStop(1, "rgba(0,0,0,0)");
       ctx.globalAlpha = clamp(0.42 * amp * breathe, 0.15, 0.85);
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(mx, by, haloR, 0, Math.PI * 2);
-      ctx.fill();
+      const halo = sprites.getRadialHalo("bulb-" + color, color, null, "rgba(0,0,0,0)", dpr);
+      blitSprite(ctx, halo, mx, by, haloR * 2);
 
       ctx.globalAlpha = 0.72 + 0.28 * breathe;
       ctx.fillStyle = color;
@@ -479,9 +651,8 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile) {
       ctx.ellipse(mx, by, festiveLevel ? 3.2 : 2.7, festiveLevel ? 4.2 : 3.6, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // 浓郁/盛典档位：每隔几盏灯下方缀一颗金色星芒小挂饰
       if (richLevel && i % 3 === 1) {
-        drawMiniStar(ctx, mx, by + (festiveLevel ? 10 : 8), festiveLevel ? 4.2 : 3.2, "#fde047", 0.5 + 0.5 * breathe);
+        drawMiniStar(ctx, mx, by + (festiveLevel ? 10 : 8), festiveLevel ? 4.2 : 3.2, "#fde047", 0.5 + 0.5 * breathe, sprites, dpr);
       }
     }
   } else if (theme.rimStyle === "spring-lanterns") {
@@ -499,29 +670,23 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile) {
     ctx.stroke();
 
     const baseScale = festiveLevel ? 1.25 : richLevel ? 1.1 : 1.0;
-    drawChineseLantern(ctx, x0 + r + 14, yTop, baseScale, time, 0);
-    drawChineseLantern(ctx, x1 - r - 14, yTop, baseScale, time, 1.4);
+    drawChineseLantern(ctx, x0 + r + 14, yTop, baseScale, time, 0, sprites, dpr);
+    drawChineseLantern(ctx, x1 - r - 14, yTop, baseScale, time, 1.4, sprites, dpr);
     if (richLevel && cardW > 360) {
-      drawChineseLantern(ctx, x0 + r + 48, yTop + 1, baseScale * 0.78, time, 0.7);
-      drawChineseLantern(ctx, x1 - r - 48, yTop + 1, baseScale * 0.78, time, 2.2);
+      drawChineseLantern(ctx, x0 + r + 48, yTop + 1, baseScale * 0.78, time, 0.7, sprites, dpr);
+      drawChineseLantern(ctx, x1 - r - 48, yTop + 1, baseScale * 0.78, time, 2.2, sprites, dpr);
     }
     if (festiveLevel) {
       const pulse = 0.55 + 0.45 * Math.sin(time * 3.1);
-      drawMiniStar(ctx, x0 + cardW * 0.5, yTop - 6, 5.5, "#fde047", pulse);
+      drawMiniStar(ctx, x0 + cardW * 0.5, yTop - 6, 5.5, "#fde047", pulse, sprites, dpr);
     }
   } else if (theme.rimStyle === "moon-glow") {
     const mx = x1 - r - 26;
     const my = yTop - 26;
     const moonR = festiveLevel ? 12.5 : richLevel ? 11 : 9.5;
     const haloR = moonR * (festiveLevel ? 3.2 : 2.7);
-    const halo = ctx.createRadialGradient(mx, my, moonR * 0.4, mx, my, haloR);
-    halo.addColorStop(0, "rgba(254, 240, 138, 0.92)");
-    halo.addColorStop(0.45, "rgba(253, 224, 71, 0.34)");
-    halo.addColorStop(1, "rgba(253, 224, 71, 0)");
-    ctx.fillStyle = halo;
-    ctx.beginPath();
-    ctx.arc(mx, my, haloR, 0, Math.PI * 2);
-    ctx.fill();
+    const halo = sprites.getRadialHalo("moon", "rgba(254, 240, 138, 0.92)", "rgba(253, 224, 71, 0.34)", "rgba(253, 224, 71, 0)", dpr);
+    blitSprite(ctx, halo, mx, my, haloR * 2);
 
     ctx.fillStyle = "#fef9c3";
     ctx.beginPath();
@@ -529,7 +694,6 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile) {
     ctx.fill();
 
     if (richLevel) {
-      // 柔和祥云剪影从月边轻飘
       const drift = Math.sin(time * 0.6) * 8;
       ctx.fillStyle = isDark ? "rgba(254, 249, 195, 0.24)" : "rgba(250, 204, 21, 0.22)";
       ctx.beginPath();
@@ -556,7 +720,7 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile) {
       for (let i = 0; i < pts.length; i += 1) {
         const px = x0 + r + (cardW - r * 2) * pts[i];
         const pulse = 0.4 + 0.6 * Math.abs(Math.sin(time * 2.4 + i * 1.7));
-        drawMiniStar(ctx, px, yTop - 3, festiveLevel ? 4.4 : 3.4, c1, pulse);
+        drawMiniStar(ctx, px, yTop - 3, festiveLevel ? 4.4 : 3.4, c1, pulse, sprites, dpr);
       }
     }
   }
@@ -587,9 +751,14 @@ export function createSeasonalRenderer(cardEl, options = {}) {
   canvas.style.left = -SIDE_PAD + "px";
   canvas.style.top = -TOP_PAD + "px";
   canvas.style.zIndex = "3";
+  // 提升为独立 GPU 合成层，避免粒子重绘牵连父级输入框毛玻璃背景重新模糊
+  canvas.style.transform = "translateZ(0)";
+  canvas.style.willChange = "transform";
+  canvas.style.contain = "layout style paint";
   cardEl.appendChild(canvas);
 
   const ctx = canvas.getContext ? canvas.getContext("2d") : null;
+  const sprites = createSpriteCache(doc);
 
   let theme = options.theme;
   let settings = options.settings;
@@ -598,6 +767,10 @@ export function createSeasonalRenderer(cardEl, options = {}) {
   let cardW = Math.max(240, cardEl.clientWidth || 640);
   let cardH = Math.max(64, cardEl.clientHeight || 110);
   let cardRadius = 16;
+  let currentDpr = 1;
+  let lastCanvasW = 0;
+  let lastCanvasH = 0;
+  let isFocused = typeof doc.hasFocus === "function" ? doc.hasFocus() : true;
 
   let particles = [];
   let fireworks = [];
@@ -605,12 +778,18 @@ export function createSeasonalRenderer(cardEl, options = {}) {
   let fwCooldown = rand(1.1, 2.2);
   let windGust = 0;
   let rafId = null;
-  let lastTs = 0;
+  let resizeRafId = null;
+  let lastRenderTs = 0;
   let elapsed = 0;
+  let renderedFrames = 0;
   let disposed = false;
 
   function currentProfile() {
     return intensityProfile(settings.intensity);
+  }
+
+  function currentPerf() {
+    return perfProfile(settings.perfMode);
   }
 
   function applyCardAura() {
@@ -630,24 +809,55 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     cardEl.style.borderColor = border;
   }
 
-  function resize() {
+  function resize(force) {
     if (disposed) return;
     const rect = typeof cardEl.getBoundingClientRect === "function" ? cardEl.getBoundingClientRect() : null;
-    cardW = Math.max(200, Math.round((rect && rect.width) || cardEl.clientWidth || 640));
-    cardH = Math.max(56, Math.round((rect && rect.height) || cardEl.clientHeight || 110));
+    const nextW = Math.max(200, Math.round((rect && rect.width) || cardEl.clientWidth || 640));
+    const nextH = Math.max(56, Math.round((rect && rect.height) || cardEl.clientHeight || 110));
+    const perf = currentPerf();
+    const nextDpr = Math.min(perf.maxDpr, Math.max(1, win.devicePixelRatio || 1));
+
+    if (!force && nextW === cardW && nextH === cardH && nextDpr === currentDpr && lastCanvasW > 0) {
+      return;
+    }
+
+    cardW = nextW;
+    cardH = nextH;
+    if (nextDpr !== currentDpr) {
+      currentDpr = nextDpr;
+      sprites.clear();
+    }
     if (win.getComputedStyle) {
       const r = parseFloat(win.getComputedStyle(cardEl).borderTopLeftRadius);
       if (!Number.isNaN(r)) cardRadius = r;
     }
     const totalW = cardW + SIDE_PAD * 2;
     const totalH = cardH + TOP_PAD + BOTTOM_PAD;
-    const dpr = Math.min(2, win.devicePixelRatio || 1);
+    const pxW = Math.round(totalW * currentDpr);
+    const pxH = Math.round(totalH * currentDpr);
+
     canvas.style.width = totalW + "px";
     canvas.style.height = totalH + "px";
-    canvas.width = Math.round(totalW * dpr);
-    canvas.height = Math.round(totalH * dpr);
+    if (pxW !== lastCanvasW || pxH !== lastCanvasH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+      lastCanvasW = pxW;
+      lastCanvasH = pxH;
+    }
     if (ctx && typeof ctx.setTransform === "function") {
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+    }
+  }
+
+  function scheduleResize() {
+    if (disposed || resizeRafId !== null) return;
+    if (typeof win.requestAnimationFrame === "function") {
+      resizeRafId = win.requestAnimationFrame(() => {
+        resizeRafId = null;
+        resize(false);
+      });
+    } else {
+      resize(false);
     }
   }
 
@@ -803,24 +1013,27 @@ export function createSeasonalRenderer(cardEl, options = {}) {
 
     const prof = currentProfile();
     if (settings.rimDecor) {
-      drawRimDecor(ctx, theme, cardW, cardRadius, elapsed, isDark, prof);
+      drawRimDecor(ctx, theme, cardW, cardRadius, elapsed, isDark, prof, sprites, currentDpr);
     }
 
     for (let i = 0; i < particles.length; i += 1) {
-      drawParticle(ctx, particles[i], isDark, prof.glowBoost);
+      drawParticle(ctx, particles[i], isDark, prof.glowBoost, sprites, currentDpr);
     }
 
-    for (let i = 0; i < fireworks.length; i += 1) {
-      const f = fireworks[i];
-      const a = Math.max(0, 1 - f.life / f.maxLife);
+    if (fireworks.length > 0) {
       ctx.save();
-      ctx.globalAlpha = a;
-      ctx.fillStyle = f.color;
-      ctx.shadowColor = f.color;
-      ctx.shadowBlur = 7 * prof.glowBoost;
-      ctx.beginPath();
-      ctx.arc(f.x, f.y, f.size * (0.6 + 0.4 * a), 0, Math.PI * 2);
-      ctx.fill();
+      for (let i = 0; i < fireworks.length; i += 1) {
+        const f = fireworks[i];
+        const a = Math.max(0, 1 - f.life / f.maxLife);
+        ctx.globalAlpha = a;
+        const drawR = f.size * (0.65 + 0.35 * a) * (3.1 + 0.55 * prof.glowBoost);
+        if (!blitSprite(ctx, sprites.getFireworkOrb(f.color, currentDpr), f.x, f.y, drawR)) {
+          ctx.fillStyle = f.color;
+          ctx.beginPath();
+          ctx.arc(f.x, f.y, f.size * (0.6 + 0.4 * a), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
       ctx.restore();
     }
   }
@@ -831,18 +1044,28 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       rafId = null;
       return;
     }
-    if (!lastTs) lastTs = ts;
-    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
-    lastTs = ts;
+    const perf = currentPerf();
+    const baseFps = isFocused ? perf.fps : perf.blurFps;
+    const targetFps = reducedMotion ? Math.min(baseFps, 24) : baseFps;
+    const minFrameMs = 1000 / Math.max(10, targetFps);
+
+    if (lastRenderTs > 0 && ts - lastRenderTs < minFrameMs * 0.92) {
+      rafId = win.requestAnimationFrame(tick);
+      return;
+    }
+
+    const dt = lastRenderTs > 0 ? clamp((ts - lastRenderTs) / 1000, 0.001, 0.06) : 1 / Math.max(30, targetFps);
+    lastRenderTs = ts;
     step(dt);
     render();
+    renderedFrames += 1;
     rafId = win.requestAnimationFrame(tick);
   }
 
   function ensureRunning() {
     if (disposed || !settings.enabled || doc.hidden) return;
     if (rafId === null && typeof win.requestAnimationFrame === "function") {
-      lastTs = 0;
+      lastRenderTs = 0;
       rafId = win.requestAnimationFrame(tick);
     }
   }
@@ -859,14 +1082,26 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     else ensureRunning();
   }
 
+  function onFocus() {
+    isFocused = true;
+  }
+
+  function onBlur() {
+    isFocused = false;
+  }
+
   let ro = null;
   if (typeof win.ResizeObserver === "function") {
-    ro = new win.ResizeObserver(() => resize());
+    ro = new win.ResizeObserver(() => scheduleResize());
     ro.observe(cardEl);
   }
   doc.addEventListener("visibilitychange", onVisibilityChange);
+  if (typeof win.addEventListener === "function") {
+    win.addEventListener("focus", onFocus);
+    win.addEventListener("blur", onBlur);
+  }
 
-  resize();
+  resize(true);
   applyCardAura();
   if (settings.enabled) {
     const prof = currentProfile();
@@ -883,6 +1118,8 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       if (disposed) return;
       const themeChanged = next.theme && next.theme.id !== theme.id;
       const intensityChanged = next.settings && next.settings.intensity !== settings.intensity;
+      const perfChanged = next.settings && next.settings.perfMode !== settings.perfMode;
+      const darkChanged = typeof next.isDark === "boolean" && next.isDark !== isDark;
       if (next.theme) theme = next.theme;
       if (next.settings) settings = next.settings;
       if (typeof next.isDark === "boolean") isDark = next.isDark;
@@ -890,6 +1127,9 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       if (themeChanged) {
         particles = [];
         fireworks = [];
+      }
+      if (perfChanged || darkChanged) {
+        resize(true);
       }
       applyCardAura();
       if (!settings.enabled) {
@@ -930,9 +1170,14 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       ensureRunning();
     },
     getStats() {
+      const perf = currentPerf();
       return {
         themeId: theme.id,
         intensity: settings.intensity,
+        perfMode: perf.id,
+        targetFps: isFocused ? perf.fps : perf.blurFps,
+        dpr: currentDpr,
+        renderedFrames,
         particleCount: particles.length,
         fireworkCount: fireworks.length,
         running: rafId !== null,
@@ -943,10 +1188,19 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       if (disposed) return;
       disposed = true;
       stopLoop();
+      if (resizeRafId !== null && typeof win.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(resizeRafId);
+        resizeRafId = null;
+      }
       doc.removeEventListener("visibilitychange", onVisibilityChange);
+      if (typeof win.removeEventListener === "function") {
+        win.removeEventListener("focus", onFocus);
+        win.removeEventListener("blur", onBlur);
+      }
       if (ro) {
         try { ro.disconnect(); } catch { /* ignore */ }
       }
+      sprites.clear();
       if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
       try {
         cardEl.style.boxShadow = prevBoxShadow;
