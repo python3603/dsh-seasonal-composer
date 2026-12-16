@@ -6,17 +6,24 @@
  */
 import { resolveActiveState, getMeteorologicalSeason, detectFestival, getChineseLunarDate, isChineseNewYearEve, getSolarYmd } from "./calendar.mjs";
 import { THEMES, SEASON_IDS, FESTIVAL_IDS, getThemeById } from "./themes.mjs";
-import { DEFAULT_SETTINGS, INTENSITY_LEVELS, PERF_MODES, SETTINGS_KEY, SETTINGS_EVENT, normalizeSettings, readSettings, writeSettings, intensityProfile, perfProfile } from "./settings.mjs";
+import { DEFAULT_SETTINGS, INTENSITY_LEVELS, PERF_MODES, LAYER_MODES, SETTINGS_KEY, SETTINGS_EVENT, normalizeSettings, readSettings, writeSettings, intensityProfile, perfProfile, layerProfile } from "./settings.mjs";
 import { createSeasonalRenderer } from "./renderer.mjs";
 
 export const PACKAGE_ID = "dsh-seasonal-composer";
 export const SLOT_NAME = "conversation.input.right";
+export const SETTINGS_SLOT_NAME = "settings.section";
 export const ENTRY_ID = "seasonal-composer";
 export const STYLE_MARKER = PACKAGE_ID;
 
 const activeCards = new WeakSet();
 
 export const CSS = [
+  "[data-dsc-card='1'] > :last-child:not([data-dsc-part]){z-index:1}",
+  ".dsc-settings{display:flex;flex-direction:column;gap:10px;max-width:640px;color:var(--dsw-alias-label-pri,inherit);font:13px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif}",
+  ".dsc-settings__head{display:flex;align-items:center;justify-content:space-between;gap:10px}",
+  ".dsc-settings__title{font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px}",
+  ".dsc-settings__desc{font-size:12px;color:var(--dsw-alias-label-sec,inherit);opacity:.82}",
+  ".dsc-settings__card{padding:11px 13px;border-radius:12px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.22));background:var(--dsw-alias-bg-sec,rgba(128,128,128,.05))}",
   ".dsc-pill{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.22));background:transparent;color:var(--dsw-alias-label-sec,inherit);font:500 12px/1 system-ui,-apple-system,'Segoe UI',sans-serif;cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease,transform .12s ease;white-space:nowrap;user-select:none}",
   ".dsc-pill:hover{background:var(--dsw-alias-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-pri,inherit)}",
   ".dsc-pill:active{transform:scale(.96)}",
@@ -76,16 +83,74 @@ export function installStyles(doc) {
   }
 }
 
+export function parseRgbLuminance(colorStr) {
+  if (typeof colorStr !== "string") return null;
+  const m = colorStr.match(/rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)/i);
+  if (!m) return null;
+  const r = Number(m[1]);
+  const g = Number(m[2]);
+  const b = Number(m[3]);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+}
+
+/**
+ * 深浅色主题检测：
+ *   1. 当宿主定义了 --dsw-alias-label-pri / --dsw-label-pri 主题变量时，使用 0 尺寸隐藏探针读取
+ *      计算后的 RGB 主文字亮度（主文字亮 => 深色主题），兼容任意换肤或壁纸插件；
+ *   2. 否则回退到 body[data-ds-dark-theme]、.dark class 与系统 prefers-color-scheme。
+ */
 export function detectDarkTheme(doc) {
   try {
     const d = doc || (typeof document !== "undefined" ? document : null);
     if (!d || !d.body) return false;
-    if (d.body.hasAttribute("data-ds-dark-theme")) return true;
-    if (d.documentElement && d.documentElement.classList.contains("dark")) return true;
-    if (d.body.classList.contains("dark")) return true;
+    const w = d.defaultView || (typeof window !== "undefined" ? window : null);
+
+    if (w && typeof w.getComputedStyle === "function" && typeof d.createElement === "function") {
+      const bodyStyle = w.getComputedStyle(d.body);
+      const rootStyle = d.documentElement ? w.getComputedStyle(d.documentElement) : null;
+      const hasVar = Boolean(
+        (bodyStyle && typeof bodyStyle.getPropertyValue === "function" &&
+          (bodyStyle.getPropertyValue("--dsw-alias-label-pri").trim() || bodyStyle.getPropertyValue("--dsw-label-pri").trim())) ||
+        (rootStyle && typeof rootStyle.getPropertyValue === "function" &&
+          (rootStyle.getPropertyValue("--dsw-alias-label-pri").trim() || rootStyle.getPropertyValue("--dsw-label-pri").trim()))
+      );
+      if (hasVar) {
+        let probe = typeof d.querySelector === "function" ? d.querySelector('span[data-dsc-probe="theme"]') : null;
+        if (!probe && typeof d.body.appendChild === "function") {
+          probe = d.createElement("span");
+          probe.setAttribute("data-dsc-probe", "theme");
+          probe.setAttribute("aria-hidden", "true");
+          probe.style.cssText =
+            "position:fixed;left:-9999px;top:0;width:0;height:0;visibility:hidden;pointer-events:none;color:var(--dsw-alias-label-pri,var(--dsw-label-pri))";
+          d.body.appendChild(probe);
+        }
+        if (probe) {
+          const lum = parseRgbLuminance(w.getComputedStyle(probe).color);
+          if (lum !== null) return lum > 0.5;
+        }
+      }
+    }
+
+    if (typeof d.body.hasAttribute === "function" && d.body.hasAttribute("data-ds-dark-theme")) return true;
+    if (d.documentElement && d.documentElement.classList && d.documentElement.classList.contains("dark")) return true;
+    if (d.body.classList && d.body.classList.contains("dark")) return true;
     return false;
   } catch {
     return false;
+  }
+}
+
+export function readDraftLength(cardEl) {
+  try {
+    if (!cardEl || typeof cardEl.querySelector !== "function") return 0;
+    const ta = cardEl.querySelector("textarea");
+    if (ta && typeof ta.value === "string") return ta.value.length;
+    const ce = cardEl.querySelector("[contenteditable='true']");
+    if (ce) return (ce.textContent || "").trim().length;
+    return 0;
+  } catch {
+    return 0;
   }
 }
 
@@ -272,6 +337,7 @@ export function createSeasonalClient(React, ReactDOM) {
     const accent = isDark ? theme.accentDark : theme.accentLight;
     const curProf = intensityProfile(settings.intensity);
     const curPerf = perfProfile(settings.perfMode);
+    const curLayer = layerProfile(settings.layerMode);
     const popRef = React.useRef(null);
     const useIsoLayoutEffect = React.useLayoutEffect || React.useEffect;
 
@@ -497,6 +563,24 @@ export function createSeasonalClient(React, ReactDOM) {
       React.createElement(
         "div",
         { className: "dsc-row" },
+        React.createElement("span", null, "图层层级（" + curLayer.label + "）"),
+        React.createElement(
+          "div",
+          { className: "dsc-seg" },
+          LAYER_MODES.map(function (lm) {
+            return React.createElement("button", {
+              key: lm.id,
+              type: "button",
+              title: lm.hint,
+              "data-active": settings.layerMode === lm.id ? "1" : "0",
+              onClick: function () { onChange({ layerMode: lm.id }); },
+            }, lm.label);
+          })
+        )
+      ),
+      React.createElement(
+        "div",
+        { className: "dsc-row" },
         React.createElement("span", null, "气象半球"),
         React.createElement(
           "div",
@@ -538,7 +622,23 @@ export function createSeasonalClient(React, ReactDOM) {
             checked: settings.typingBurst,
             onChange: function (e) { onChange({ typingBurst: e.target.checked }); },
           }),
-          "打字/发送互动"
+          "打字融霜/发送吹雪"
+        ),
+        React.createElement("label", null,
+          React.createElement("input", {
+            type: "checkbox",
+            checked: settings.pointerWind,
+            onChange: function (e) { onChange({ pointerWind: e.target.checked }); },
+          }),
+          "鼠标微风/点击雕雪"
+        ),
+        React.createElement("label", null,
+          React.createElement("input", {
+            type: "checkbox",
+            checked: settings.cardLayer,
+            onChange: function (e) { onChange({ cardLayer: e.target.checked }); },
+          }),
+          "卡内霜层与底纹"
         ),
         React.createElement("label", null,
           React.createElement("input", {
@@ -546,7 +646,7 @@ export function createSeasonalClient(React, ReactDOM) {
             checked: settings.rimDecor,
             onChange: function (e) { onChange({ rimDecor: e.target.checked }); },
           }),
-          "顶边微装饰"
+          "顶边雪脊与微装饰"
         ),
         React.createElement("label", null,
           React.createElement("input", {
@@ -568,10 +668,10 @@ export function createSeasonalClient(React, ReactDOM) {
       React.createElement(
         "div",
         { className: "dsc-foot" },
-        React.createElement("button", { type: "button", className: "dsc-btn", onClick: onBurst }, "🎆 试放一簇特效"),
+        React.createElement("button", { type: "button", className: "dsc-btn", onClick: onBurst }, "试放一簇特效"),
         React.createElement("button", { type: "button", className: "dsc-btn", onClick: onReset }, "恢复默认")
       ),
-      React.createElement("div", { className: "dsc-tip" }, "快捷键 Alt + Shift + S 可随时开关设置面板")
+      React.createElement("div", { className: "dsc-tip" }, "Alt + Shift + S 开关面板 · 划过吹散粒子 · 点击雪脊雕雪 · 发送吹飞积雪")
     );
 
     if (ReactDOM && typeof ReactDOM.createPortal === "function" && typeof document !== "undefined" && document.body) {
@@ -625,10 +725,12 @@ export function createSeasonalClient(React, ReactDOM) {
 
     React.useEffect(function () {
       if (typeof MutationObserver === "undefined" || !document.body) return undefined;
-      const mo = new MutationObserver(function () {
-        setIsDark(detectDarkTheme(document));
-      });
-      mo.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme", "class"] });
+      const onThemeChange = function () { setIsDark(detectDarkTheme(document)); };
+      const mo = new MutationObserver(onThemeChange);
+      mo.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme", "class", "style"] });
+      if (document.documentElement) {
+        mo.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style"] });
+      }
       return function () { mo.disconnect(); };
     }, []);
 
@@ -647,7 +749,11 @@ export function createSeasonalClient(React, ReactDOM) {
       rendererRef.current = renderer;
 
       let lastTypeBurst = 0;
+      function syncDraft() {
+        renderer.notifyDraft(readDraftLength(card));
+      }
       function onInput() {
+        syncDraft();
         const now = Date.now();
         if (now - lastTypeBurst < 140) return;
         lastTypeBurst = now;
@@ -656,15 +762,21 @@ export function createSeasonalClient(React, ReactDOM) {
       function onKeyDown(e) {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           renderer.triggerBurst("send");
+          setTimeout(syncDraft, 80);
         }
+      }
+      function onKeyUp() {
+        syncDraft();
       }
 
       card.addEventListener("input", onInput, { passive: true });
       card.addEventListener("keydown", onKeyDown, { passive: true });
+      card.addEventListener("keyup", onKeyUp, { passive: true });
 
       return function () {
         card.removeEventListener("input", onInput);
         card.removeEventListener("keydown", onKeyDown);
+        card.removeEventListener("keyup", onKeyUp);
         renderer.dispose();
         activeCards.delete(card);
         if (rendererRef.current === renderer) rendererRef.current = null;
@@ -744,25 +856,284 @@ export function createSeasonalClient(React, ReactDOM) {
     );
   }
 
+  /** 官方设置页（settings.section）：隐藏输入框徽章后依然有永久入口可调全部设置 */
+  function SeasonalSettingsSection() {
+    const [settings, setSettings] = React.useState(function () { return readSettings(); });
+    const [isDark, setIsDark] = React.useState(function () { return detectDarkTheme(); });
+    const state = React.useMemo(function () {
+      return resolveActiveState(settings, new Date());
+    }, [settings]);
+    const theme = React.useMemo(function () {
+      return getThemeById(state.activeId);
+    }, [state.activeId]);
+
+    React.useEffect(function () {
+      function onSettingsChanged(e) {
+        if (e && e.detail) setSettings(normalizeSettings(e.detail));
+        else setSettings(readSettings());
+      }
+      window.addEventListener(SETTINGS_EVENT, onSettingsChanged);
+      return function () { window.removeEventListener(SETTINGS_EVENT, onSettingsChanged); };
+    }, []);
+
+    React.useEffect(function () {
+      if (typeof MutationObserver === "undefined" || !document.body) return undefined;
+      const onThemeChange = function () { setIsDark(detectDarkTheme(document)); };
+      const mo = new MutationObserver(onThemeChange);
+      mo.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme", "class", "style"] });
+      return function () { mo.disconnect(); };
+    }, []);
+
+    function onChange(partial) {
+      setSettings(writeSettings(partial));
+    }
+
+    const accent = isDark ? theme.accentDark : theme.accentLight;
+    const curProf = intensityProfile(settings.intensity);
+    const curPerf = perfProfile(settings.perfMode);
+    const curLayer = layerProfile(settings.layerMode);
+
+    return React.createElement(
+      "div",
+      { className: "dsc-settings", style: { "--dsc-accent": accent } },
+      React.createElement(
+        "div",
+        { className: "dsc-settings__head" },
+        React.createElement(
+          "div",
+          { className: "dsc-settings__title" },
+          renderThemeIcon(theme, 18, accent),
+          React.createElement("span", null, "四季与节日输入框彩蛋")
+        ),
+        React.createElement(
+          "button",
+          { type: "button", className: "dsc-btn", onClick: function () { setSettings(writeSettings(DEFAULT_SETTINGS)); } },
+          "恢复默认"
+        )
+      ),
+      React.createElement(
+        "div",
+        { className: "dsc-settings__desc" },
+        state.solarLabel + (state.lunarLabel ? " · " + state.lunarLabel : "") +
+          " · 当前生效：" + theme.label + "（" + theme.subtitle + "）"
+      ),
+      React.createElement(
+        "div",
+        { className: "dsc-settings__card" },
+        React.createElement("div", { className: "dsc-pop__sec", style: { marginTop: 0 } }, "季节与节日主题"),
+        React.createElement(
+          "div",
+          { className: "dsc-grid" },
+          React.createElement(
+            "button",
+            {
+              type: "button",
+              className: "dsc-chip dsc-chip--full",
+              "data-active": settings.override === "auto" ? "1" : "0",
+              onClick: function () { onChange({ override: "auto", enabled: true }); },
+            },
+            "自动跟随气象学日期与农历节日"
+          ),
+          SEASON_IDS.map(function (id) {
+            const t = THEMES[id];
+            const cardAccent = isDark ? t.accentDark : t.accentLight;
+            const months = settings.hemisphere === "south" ? t.monthsSouth : t.monthsNorth;
+            return React.createElement(
+              "button",
+              {
+                key: id,
+                type: "button",
+                className: "dsc-season-card",
+                "data-active": settings.override === id ? "1" : "0",
+                style: { "--dsc-card-accent": cardAccent },
+                onClick: function () { onChange({ override: id, enabled: true }); },
+              },
+              React.createElement("span", { className: "dsc-season-card__ico" }, React.createElement(SeasonSvgIcon, { kind: t.svgIcon, size: 17 })),
+              React.createElement(
+                "span",
+                { className: "dsc-season-card__txt" },
+                React.createElement(
+                  "span",
+                  { className: "dsc-season-card__top" },
+                  React.createElement("span", { className: "dsc-season-card__name" }, t.label),
+                  React.createElement("span", { className: "dsc-season-card__mo" }, months)
+                ),
+                React.createElement("span", { className: "dsc-season-card__sub" }, t.subtitle)
+              )
+            );
+          }),
+          FESTIVAL_IDS.map(function (id) {
+            const t = THEMES[id];
+            return React.createElement(
+              "button",
+              {
+                key: id,
+                type: "button",
+                className: "dsc-chip",
+                "data-active": settings.override === id ? "1" : "0",
+                onClick: function () { onChange({ override: id, enabled: true }); },
+              },
+              t.icon + " " + t.label
+            );
+          })
+        )
+      ),
+      React.createElement(
+        "div",
+        { className: "dsc-settings__card" },
+        React.createElement(
+          "div",
+          { className: "dsc-pop__sec", style: { marginTop: 0 } },
+          React.createElement("span", null, "动画氛围强度（5 档动态范围）"),
+          React.createElement("span", null, curProf.label + " · " + curProf.mult + "×")
+        ),
+        React.createElement(
+          "div",
+          { className: "dsc-seg dsc-seg--5" },
+          INTENSITY_LEVELS.map(function (lvl) {
+            return React.createElement("button", {
+              key: lvl.id,
+              type: "button",
+              "data-active": settings.intensity === lvl.id ? "1" : "0",
+              onClick: function () { onChange({ intensity: lvl.id, enabled: true }); },
+            }, lvl.label);
+          })
+        ),
+        React.createElement(
+          "div",
+          { className: "dsc-row" },
+          React.createElement("span", null, "渲染性能（" + curPerf.hint + "）"),
+          React.createElement(
+            "div",
+            { className: "dsc-seg" },
+            PERF_MODES.map(function (pm) {
+              return React.createElement("button", {
+                key: pm.id,
+                type: "button",
+                title: pm.hint,
+                "data-active": settings.perfMode === pm.id ? "1" : "0",
+                onClick: function () { onChange({ perfMode: pm.id }); },
+              }, pm.label);
+            })
+          )
+        ),
+        React.createElement(
+          "div",
+          { className: "dsc-row" },
+          React.createElement("span", null, "图层层级（" + curLayer.hint + "）"),
+          React.createElement(
+            "div",
+            { className: "dsc-seg" },
+            LAYER_MODES.map(function (lm) {
+              return React.createElement("button", {
+                key: lm.id,
+                type: "button",
+                title: lm.hint,
+                "data-active": settings.layerMode === lm.id ? "1" : "0",
+                onClick: function () { onChange({ layerMode: lm.id }); },
+              }, lm.label);
+            })
+          )
+        ),
+        React.createElement(
+          "div",
+          { className: "dsc-row" },
+          React.createElement("span", null, "气象半球"),
+          React.createElement(
+            "div",
+            { className: "dsc-seg" },
+            React.createElement("button", {
+              type: "button",
+              "data-active": settings.hemisphere === "north" ? "1" : "0",
+              onClick: function () { onChange({ hemisphere: "north" }); },
+            }, "北半球"),
+            React.createElement("button", {
+              type: "button",
+              "data-active": settings.hemisphere === "south" ? "1" : "0",
+              onClick: function () { onChange({ hemisphere: "south" }); },
+            }, "南半球")
+          )
+        ),
+        React.createElement(
+          "div",
+          { className: "dsc-switches" },
+          [
+            ["enabled", "启用彩蛋特效"],
+            ["festivals", "自动节日特效"],
+            ["typingBurst", "打字融霜/发送吹雪"],
+            ["pointerWind", "鼠标微风/点击雕雪"],
+            ["cardLayer", "卡内霜层与底纹"],
+            ["rimDecor", "顶边雪脊与微装饰"],
+            ["borderGlow", "输入框氛围光边"],
+            ["showPill", "显示输入框季节徽章"],
+          ].map(function (pair) {
+            return React.createElement("label", { key: pair[0] },
+              React.createElement("input", {
+                type: "checkbox",
+                checked: Boolean(settings[pair[0]]),
+                onChange: function (e) {
+                  const patch = {};
+                  patch[pair[0]] = e.target.checked;
+                  onChange(patch);
+                },
+              }),
+              pair[1]
+            );
+          })
+        )
+      )
+    );
+  }
+
   const inject = ["slots"];
+
+  function disposeHandle(handle) {
+    return function () {
+      if (typeof handle === "function") handle();
+      else if (handle && typeof handle.dispose === "function") handle.dispose();
+    };
+  }
 
   function apply(ctx) {
     installStyles();
     try {
       if (!ctx || !ctx.slots || typeof ctx.slots.inject !== "function") return;
-      ctx.slots.inject(SLOT_NAME, function () {
-        return ctx.slots.register(
-          {
-            name: SLOT_NAME,
-            id: ENTRY_ID,
-            order: 85,
-            label: function () { return "Seasonal Composer"; },
-          },
-          function SeasonalComposerSlot(props) {
-            return React.createElement(SeasonalComposerWidget, props);
-          }
-        );
-      });
+      const registerComposer = function () {
+        return ctx.slots.inject(SLOT_NAME, function () {
+          return ctx.slots.register(
+            {
+              name: SLOT_NAME,
+              id: ENTRY_ID,
+              order: 85,
+              label: function () { return "Seasonal Composer"; },
+            },
+            function SeasonalComposerSlot(props) {
+              return React.createElement(SeasonalComposerWidget, props);
+            }
+          );
+        });
+      };
+      const registerSettings = function () {
+        return ctx.slots.inject(SETTINGS_SLOT_NAME, function () {
+          return ctx.slots.register(
+            {
+              name: SETTINGS_SLOT_NAME,
+              id: ENTRY_ID,
+              order: 85,
+              label: "四季与节日彩蛋",
+            },
+            SeasonalSettingsSection
+          );
+        });
+      };
+
+      if (typeof ctx.effect === "function") {
+        ctx.effect(function () { return disposeHandle(registerComposer()); }, "seasonal-composer: input slot");
+        ctx.effect(function () { return disposeHandle(registerSettings()); }, "seasonal-composer: settings section");
+      } else {
+        registerComposer();
+        registerSettings();
+      }
     } catch (error) {
       try {
         console.error("[" + PACKAGE_ID + "] 插槽注册失败：", error);
@@ -778,6 +1149,7 @@ export function createSeasonalClient(React, ReactDOM) {
     __internals: {
       PACKAGE_ID,
       SLOT_NAME,
+      SETTINGS_SLOT_NAME,
       ENTRY_ID,
       CSS,
       THEMES,
@@ -786,6 +1158,7 @@ export function createSeasonalClient(React, ReactDOM) {
       DEFAULT_SETTINGS,
       INTENSITY_LEVELS,
       PERF_MODES,
+      LAYER_MODES,
       SETTINGS_KEY,
       SETTINGS_EVENT,
       getSolarYmd,
@@ -800,12 +1173,16 @@ export function createSeasonalClient(React, ReactDOM) {
       writeSettings,
       intensityProfile,
       perfProfile,
+      layerProfile,
       computePopoverPlacement,
+      parseRgbLuminance,
+      readDraftLength,
       installStyles,
       detectDarkTheme,
       findComposerCard,
       createSeasonalRenderer,
       SeasonalComposerWidget,
+      SeasonalSettingsSection,
       SeasonSvgIcon,
     },
   };

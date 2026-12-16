@@ -13,9 +13,10 @@ import {
   resolveActiveState,
 } from "../src/calendar.mjs";
 import { THEMES, SEASON_IDS, FESTIVAL_IDS } from "../src/themes.mjs";
-import { DEFAULT_SETTINGS, INTENSITY_LEVELS, PERF_MODES, normalizeSettings, intensityProfile, perfProfile } from "../src/settings.mjs";
+import { DEFAULT_SETTINGS, INTENSITY_LEVELS, PERF_MODES, LAYER_MODES, normalizeSettings, intensityProfile, perfProfile, layerProfile } from "../src/settings.mjs";
+import { createSnowRidge, createFrostState, applyPointerWind } from "../src/physics.mjs";
 import { createSeasonalRenderer } from "../src/renderer.mjs";
-import { computePopoverPlacement } from "../src/client-main.mjs";
+import { computePopoverPlacement, parseRgbLuminance, detectDarkTheme } from "../src/client-main.mjs";
 import hostPlugin from "../lib/index.js";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -162,7 +163,17 @@ test("Canvas 渲染器挂载、打字/发送迸发与 dispose 100% 清理还原"
     clientWidth: 680,
     clientHeight: 120,
     style: { position: "", boxShadow: "0 2px 4px rgba(0,0,0,.1)", borderColor: "" },
-    getBoundingClientRect: () => ({ width: 680, height: 120 }),
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    get firstChild() { return children[0] || null; },
+    getBoundingClientRect: () => ({ left: 100, top: 200, width: 680, height: 120 }),
+    insertBefore(el, ref) {
+      el.parentNode = card;
+      const idx = children.indexOf(ref);
+      if (idx >= 0) children.splice(idx, 0, el);
+      else children.unshift(el);
+    },
     appendChild(el) { el.parentNode = card; children.push(el); },
     removeChild(el) {
       const idx = children.indexOf(el);
@@ -178,20 +189,29 @@ test("Canvas 渲染器挂载、打字/发送迸发与 dispose 100% 清理还原"
     reducedMotion: false,
   });
 
-  assert.equal(children.length, 1);
-  assert.equal(children[0].attrs["data-dsc-part"], "canvas");
-  assert.equal(children[0].style.pointerEvents, "none");
-  assert.equal(children[0].style.transform, "translateZ(0)");
-  assert.equal(children[0].style.willChange, "transform");
+  assert.equal(children.length, 2, "应挂载卡内底纹层与天空带双画布");
+  const cardCanvasEl = children.find((el) => el.attrs["data-dsc-part"] === "card-canvas");
+  const skyCanvasEl = children.find((el) => el.attrs["data-dsc-part"] === "canvas");
+  assert.ok(cardCanvasEl && skyCanvasEl);
+  assert.equal(skyCanvasEl.style.pointerEvents, "none");
+  assert.equal(skyCanvasEl.style.transform, "translateZ(0)");
+  assert.equal(skyCanvasEl.style.willChange, "transform");
+  assert.equal(skyCanvasEl.style.zIndex, "-1", "默认面板之下层级 z-index 应为 -1");
+  assert.equal(card.attrs["data-dsc-card"], "1");
   assert.equal(card.style.position, "relative");
+
+  r.update({ settings: { ...DEFAULT_SETTINGS, layerMode: "over" } });
+  assert.equal(skyCanvasEl.style.zIndex, "3", "前景飘落层级 z-index 应为 3");
 
   const before = r.getStats().particleCount;
   r.triggerBurst("send");
   assert.ok(r.getStats().particleCount > before, "发送迸发应增加粒子数");
   assert.ok(r.getStats().fireworkCount > 0, "春节发送迸发应触发微烟花");
+  assert.equal(r.getStats().gustActive, true, "发送迸发应触发阵风吹雪/扫风状态");
 
   r.dispose();
-  assert.equal(children.length, 0, "dispose 必须移除 canvas");
+  assert.equal(children.length, 0, "dispose 必须移除全部两层 canvas");
+  assert.equal(card.attrs["data-dsc-card"], undefined, "dispose 必须清理 data-dsc-card");
   assert.equal(card.style.position, "", "dispose 必须还原 position");
   assert.equal(card.style.boxShadow, "0 2px 4px rgba(0,0,0,.1)", "dispose 必须还原 boxShadow");
   assert.equal(listeners.size, 0, "dispose 必须清理 visibilitychange 监听");
@@ -311,6 +331,126 @@ test("设置弹窗视口自适配定位：新会话居中输入框绝不被顶�
   assert.equal(tinyWin.maxHeight, 496);
 });
 
+test("物理互动引擎：动态雪脊累积/雕雪/吹飞、打字融霜与鼠标微风推力", () => {
+  const ridge = createSnowRidge(64);
+  ridge.seed(10);
+  const initialMid = ridge.sample(0.5);
+  assert.ok(initialMid > 0.5, "初始雪脊应有自然微积雪");
+
+  ridge.deposit(0.5, 2.5, 14);
+  assert.ok(ridge.sample(0.5) > initialMid, "雪花落边应使雪脊高度上升");
+
+  const removed = ridge.carve(0.5, 0.08, 6);
+  assert.ok(removed > 0, "点击雕雪应削去雪脊");
+  assert.ok(ridge.sample(0.5) < initialMid, "雕雪后局部高度应低于此前");
+
+  const swept = ridge.sweepRange(0, 1, 0.8);
+  assert.ok(swept.length > 10, "阵风扫过应吹起多个雪脊采样点");
+  assert.ok(ridge.averageHeight() < initialMid * 0.4, "吹雪后平均雪脊高度应显著下降");
+
+  const frost = createFrostState();
+  const f0 = frost.getLevel();
+  const r1 = frost.notifyDraft(24);
+  assert.equal(r1.grew, true);
+  for (let i = 0; i < 30; i += 1) frost.step(0.05);
+  assert.ok(frost.getLevel() < f0 - 0.3, "打字后霜层应明显融化");
+  const r2 = frost.notifyDraft(0);
+  assert.equal(r2.cleared, true, "草稿清空应回报 cleared 触发吹雪");
+  for (let i = 0; i < 120; i += 1) frost.step(0.1);
+  assert.ok(frost.getLevel() > 0.7, "长时间空置后霜层应缓缓重新凝结");
+
+  const parts = [
+    { x: 100, y: 50, vx: 0, vy: 10, vrot: 0 },
+    { x: 400, y: 50, vx: 0, vy: 10, vrot: 0 },
+  ];
+  const hit = applyPointerWind(parts, 110, 52, 220, -20, "autumn");
+  assert.equal(hit, 1, "仅半径内的粒子受鼠标微风影响");
+  assert.ok(parts[0].vx > 20, "邻近粒子应获得向右风速冲量");
+  assert.equal(parts[1].vx, 0, "远处粒子不受影响");
+});
+
+test("亮度探针与 IntersectionObserver 离屏停帧：兼容换肤与视口省电", () => {
+  assert.ok(parseRgbLuminance("rgb(244, 244, 245)") > 0.9);
+  assert.ok(parseRgbLuminance("rgb(24, 24, 27)") < 0.2);
+  assert.ok(parseRgbLuminance("rgba(255 255 255 / 0.9)") > 0.9);
+
+  // 模拟存在 --dsw-alias-label-pri 亮色主文字（即使没有 data-ds-dark-theme 属性也应识别为深色主题）
+  let probeEl = null;
+  const fakeDoc = {
+    body: {
+      hasAttribute: () => false,
+      classList: { contains: () => false },
+      appendChild(el) { probeEl = el; },
+    },
+    documentElement: { classList: { contains: () => false } },
+    querySelector: () => probeEl,
+    createElement: () => ({ style: {}, setAttribute() {} }),
+    defaultView: {
+      getComputedStyle(el) {
+        if (el === probeEl) return { color: "rgb(242, 245, 248)" };
+        return { getPropertyValue: (k) => (k === "--dsw-alias-label-pri" ? "#f2f5f8" : "") };
+      },
+    },
+  };
+  assert.equal(detectDarkTheme(fakeDoc), true, "亮色主文字应被亮度探针识别为深色主题");
+
+  // 验证 IntersectionObserver 离屏停帧与回屏恢复
+  let ioCallback = null;
+  let rafId = 0;
+  const mockCtx = {
+    setTransform() {}, clearRect() {}, save() {}, restore() {}, drawImage() {},
+    translate() {}, rotate() {}, scale() {}, beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+    arc() {}, ellipse() {}, rect() {}, fill() {}, stroke() {}, fillRect() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+    createRadialGradient: () => ({ addColorStop() {} }),
+  };
+  const win = {
+    devicePixelRatio: 1.5,
+    getComputedStyle: () => ({ position: "relative", borderTopLeftRadius: "16px" }),
+    requestAnimationFrame: () => ++rafId,
+    cancelAnimationFrame() {},
+    addEventListener() {},
+    removeEventListener() {},
+    IntersectionObserver: class {
+      constructor(cb) { ioCallback = cb; }
+      observe() {}
+      disconnect() {}
+    },
+  };
+  const doc = {
+    hidden: false,
+    hasFocus: () => true,
+    defaultView: win,
+    createElement: () => ({ style: {}, setAttribute() {}, getContext: () => mockCtx }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const card = {
+    ownerDocument: doc,
+    clientWidth: 640,
+    clientHeight: 110,
+    style: { position: "relative", boxShadow: "", borderColor: "" },
+    setAttribute() {},
+    removeAttribute() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 110 }),
+    appendChild() {},
+    removeChild() {},
+  };
+  const r = createSeasonalRenderer(card, {
+    theme: THEMES.winter,
+    settings: { ...DEFAULT_SETTINGS },
+    isDark: true,
+  });
+  assert.equal(r.getStats().running, true);
+  ioCallback([{ isIntersecting: false }]);
+  assert.equal(r.getStats().isInViewport, false);
+  assert.equal(r.getStats().running, false, "移出视口后应自动暂停 rAF");
+  ioCallback([{ isIntersecting: true }]);
+  assert.equal(r.getStats().running, true, "回到视口后应自动恢复 rAF");
+  r.dispose();
+});
+
 test("DSH 0.3.0-rc.1 兼容契约：package.json、宿主静态审计与 client.js 加载器验证", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
   assert.equal(pkg.type, "module");
@@ -338,6 +478,7 @@ test("DSH 0.3.0-rc.1 兼容契约：package.json、宿主静态审计与 client.
     Intl,
     Date,
     Math,
+    Float32Array,
     WeakSet,
     Set,
     Map,
@@ -356,20 +497,25 @@ test("DSH 0.3.0-rc.1 兼容契约：package.json、宿主静态审计与 client.
   assert.deepEqual(Array.from(mod.inject), ["slots"]);
   assert.equal(typeof mod.apply, "function");
 
-  // 验证插槽注册调用
-  let registered = null;
+  // 验证插槽注册调用（同时注册 conversation.input.right 与 settings.section）
+  const registered = [];
   mod.apply({
     slots: {
       inject(slotName, fn) {
-        assert.equal(slotName, "conversation.input.right");
         return fn();
       },
       register(meta, Comp) {
-        registered = { meta, Comp };
+        registered.push({ meta, Comp });
         return () => {};
       },
     },
   });
-  assert.equal(registered.meta.id, "seasonal-composer");
-  assert.equal(registered.meta.name, "conversation.input.right");
+  assert.equal(registered.length, 2);
+  assert.equal(registered[0].meta.id, "seasonal-composer");
+  assert.equal(registered[0].meta.name, "conversation.input.right");
+  assert.equal(registered[1].meta.id, "seasonal-composer");
+  assert.equal(registered[1].meta.name, "settings.section");
+  assert.equal(LAYER_MODES.length, 2);
+  assert.equal(layerProfile("under").zIndex, -1);
+  assert.equal(layerProfile("over").zIndex, 3);
 });

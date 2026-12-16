@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 (2026-12-16)
+
+- Added a dual-layer canvas architecture: sky canvas (`data-dsc-part="canvas"`) paired with a pre-baked inner card ambient canvas (`data-dsc-part="card-canvas"`) for winter/Christmas corner frost crystals, spring blossoms, summer glints, autumn leaves, and festival corner auras.
+- Added interactive physics (`src/physics.mjs`): 64-bin dynamic accumulating snow ridge heightfield on winter/Christmas, smooth frost melting while typing and re-crystallizing when idle, sweeping wind gusts that blow accumulated snow off on message send or draft clear, pointer wind repulsion (plus lantern swing impulse), and click-to-carve snow craters / localized bursts along the top sky strip.
+- Added layer priority control (`layerMode`: `面板之下 z-index:-1` [default] / `前景飘落 z-index:3`) so particles stay behind host task panels and popovers by default.
+- Added `--dsw-*` computed RGB luminance probe for theme dark/light detection, `IntersectionObserver` auto-pause when the composer is out of view, official DSH `settings.section` settings page, and `dsh.compatibility` metadata verified through DSH `0.3.0-rc.2`.
+
 ## 1.2.0 (2026-12-14)
 
 - Replaced all per-frame Canvas 2D `ctx.shadowBlur` and per-particle `createRadialGradient` calls with a pre-baked offscreen sprite cache (`drawImage` blit), cutting renderer frame cost dramatically with near-zero visual difference.

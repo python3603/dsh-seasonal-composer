@@ -30,26 +30,41 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-winter.png" alt="Winter snowfall and top-rim snow drift" />
+      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-winter.png?v=1.3.0" alt="Winter dynamic snow ridge and corner frost" />
       <br />
-      <sub><b>❄️ Winter · Frost & Snow</b> — Six-petal ice crystals with delicate top-rim snow drifts</sub>
+      <sub><b>❄️ Winter · Frost & Snow</b> — Dynamic snow ridge, corner frost crystals, and non-occluding snowfall</sub>
     </td>
     <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-spring-festival.png" alt="Spring Festival lanterns and fireworks" />
+      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-spring.png?v=1.3.0" alt="Spring cherry blossoms and corner petals" />
       <br />
-      <sub><b>🏮 Spring Festival</b> — Swaying red-gold lanterns, top-rim gilded glow, and fireworks</sub>
+      <sub><b>🌸 Spring · Blossom Breeze</b> — Drifting sakura petals, fresh sprout sparkles, and inner-corner blossoms</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-christmas.png" alt="Christmas string lights and snow" />
+      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-spring-festival.png?v=1.3.0" alt="Spring Festival lanterns and fireworks" />
       <br />
-      <sub><b>🎄 Christmas · Winter Lights</b> — Breathing vintage string lights across the composer rim</sub>
+      <sub><b>🏮 Spring Festival</b> — Swaying red-gold lanterns with pointer wind response and festive fireworks</sub>
     </td>
     <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-panel.png" alt="Control popover panel" />
+      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-christmas.png?v=1.3.0" alt="Christmas string lights, snow ridge, and frost" />
       <br />
-      <sub><b>🎛️ Control Popover</b> — Custom SVG season cards, 10 festival previews & 5 intensity tiers</sub>
+      <sub><b>🎄 Christmas · Winter Lights</b> — Breathing vintage string lights over dynamic snowdrifts and frost</sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="31%">
+      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-panel.png?v=1.3.0" alt="Quick control popover panel" />
+      <br />
+      <sub><b>🎛️ Control Popover (v1.3)</b> — SVG season cards, 10 festivals, performance tiers, layer mode & physics switches</sub>
+    </td>
+    <td align="center" width="69%">
+      <img src="https://raw.githubusercontent.com/python3603/dsh-seasonal-composer/main/assets/preview-settings.png?v=1.3.0" alt="Official DSH Settings integration" />
+      <br />
+      <sub><b>⚙️ Official DSH Settings</b> — Native <code>settings.section</code> page synced in real time even when the badge is hidden</sub>
     </td>
   </tr>
 </table>
@@ -100,14 +115,17 @@ Scale particle density, size, burst magnitude, rim decoration fullness, and bord
 | **Rich (`浓郁`)** | `1.85×` | Fuller petals, snowfall, and richer top-rim accents |
 | **Festive (`盛典`)** | `2.85×` | Maximum holiday energy with lively fireworks & lights |
 
-- **Typing & Send Reactivity**: Subtle upward breeze on keystrokes and a celebratory themed burst when sending messages.
-- **Viewport-Aware Popover (`Alt + Shift + S`)**: Mounted cleanly in `conversation.input.right` with bespoke inline SVG season icons, 2×2 season cards, 10 festival buttons, 3 performance modes, hemisphere switch, individual toggles, and a one-click burst test button; automatically shifts beside centered new-session composers so nothing clips off-screen.
+- **Interactive Physics & Dual-Layer Canvas (New in v1.3)**:
+  - **Dynamic Snow Ridge & Inner Card Ambient Layer**: Falling snowflakes physically accumulate on a 64-bin heightfield ridge along the composer's top edge, paired with a pre-baked inner card layer (frost crystals in winter/Christmas, corner blossoms in spring, sunlit glints in summer, autumn leaves, and festival auras);
+  - **Typing Frost-Melt & Send/Clear Gust**: Corner frost smoothly melts as you type and re-crystallizes when idle; sending a message or clearing the draft sweeps a wind gust across the snow ridge, blowing snow into drifting dust;
+  - **Pointer Wind Field & Click-to-Sculpt**: Moving the pointer gently pushes nearby leaves, petals, and snow (and swings Spring Festival lanterns); clicking the top sky strip carves craters into the snow ridge or triggers localized fireworks/bursts.
+- **Dual Control Surfaces (`Alt + Shift + S` Popover + Official `settings.section`)**: Available both via the `conversation.input.right` badge (with viewport-aware placement beside centered new-session composers) and in DSH's official Settings page so every option stays accessible even when the pill is hidden.
 - **High-Performance & Non-Intrusive**:
-  - Pre-baked offscreen sprite cache replaces all per-frame `ctx.shadowBlur` and per-particle radial gradients;
-  - Built-in 3 rendering performance tiers (`Eco 30fps · 1×` / `Balanced 60fps · 1.5×` [default] / `Ultra 120fps · 2×`) with high-refresh throttling, automatic low-FPS mode on window blur, and full pause when `document.hidden`;
-  - GPU-isolated `<canvas>` (`pointer-events: none`) avoids invalidating parent frosted-glass layers and never intercepts clicks or typing;
-  - Adapts to DSH dark/light themes, honors `prefers-reduced-motion`, and restores original DOM state cleanly on unmount/HMR;
-  - Pure ESM (`type: "module"`), **zero runtime dependencies**, injects only `["slots"]`, compatible with DSH `0.2.x` and `0.3.x`.
+  - Pre-baked offscreen sprite & card-layer caches eliminate all per-frame `ctx.shadowBlur` and per-particle radial gradients;
+  - Built-in 3 rendering performance tiers (`Eco 30fps · 1×` / `Balanced 60fps · 1.5×` [default] / `Ultra 120fps · 2×`) and 2 layer modes (`Under Panels z-index:-1` [default] / `Foreground z-index:3`);
+  - Automatic low-FPS throttle on window blur, and full pause when `document.hidden` or scrolled out of view (`IntersectionObserver`);
+  - `--dsw-*` computed RGB luminance probe adapts cleanly to custom themes/wallpapers; GPU-isolated `<canvas>` (`pointer-events: none`) restores original DOM state cleanly on unmount/HMR;
+  - Pure ESM (`type: "module"`), **zero runtime dependencies**, injects only `["slots"]`, verified on DSH `0.2.2-rc.5`, `0.3.0-rc.1`, and `0.3.0-rc.2`.
 
 ---
 
@@ -121,7 +139,7 @@ dsh plugin add dsh-seasonal-composer
 
 > Note: pnpm skips versions published within the last 24 hours by default. To install a newly published release right away, pin the exact version:
 > ```bash
-> dsh plugin add dsh-seasonal-composer@1.2.0
+> dsh plugin add dsh-seasonal-composer@1.3.0
 > ```
 
 ### Via GitHub

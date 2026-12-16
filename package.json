@@ -1,6 +1,6 @@
 {
   "name": "dsh-seasonal-composer",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "DeepSeek Harness 输入框四季与节日彩蛋插件：按气象学四季（MAM/JJA/SON/DJF）自动变换，并支持春节、圣诞、元宵、中秋、端午、七夕、元旦、国庆、万圣节等专属特效与打字互动。",
   "keywords": [
     "dsh",
@@ -59,6 +59,14 @@
     "client": {
       "platform": "web",
       "immediately": true
+    },
+    "compatibility": {
+      "dshReleases": {
+        "0.2.2-rc.5": "compatible",
+        "0.3.0-rc.1": "compatible",
+        "0.3.0-rc.2": "compatible"
+      },
+      "note": "Zero-dependency ESM plugin injecting only the required 'slots' service: mounts composer pill and dual-layer canvas via conversation.input.right on [data-composer-card] (works on both active and blank new sessions without document.body MutationObserver polling) and registers a settings page in settings.section."
     }
   },
   "scripts": {

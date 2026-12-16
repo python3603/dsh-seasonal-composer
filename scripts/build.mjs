@@ -14,6 +14,7 @@ const MODULE_ORDER = [
   "calendar.mjs",
   "themes.mjs",
   "settings.mjs",
+  "physics.mjs",
   "renderer.mjs",
   "client-main.mjs",
 ];

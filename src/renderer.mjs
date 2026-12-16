@@ -1,15 +1,16 @@
 /**
- * 高性能 Canvas 2D 四季与节日特效渲染引擎
+ * 高性能双层 Canvas 2D 四季与节日特效渲染引擎（v1.3）
  *
  * 设计纪律：
- *   1. 零逐帧 ctx.shadowBlur 与零逐帧径向渐变分配：所有发光粒子/星芒/雪花/烟花/灯笼晕光均通过离屏精灵缓存一次烘焙，逐帧仅 drawImage。
- *   2. 高刷屏自适应限帧：按 perfMode（省电 30fps / 均衡 60fps / 高刷 120fps）节流 rAF，失焦自动降频，页面隐藏彻底停帧。
- *   3. GPU 独立合成层隔离（translateZ(0) + will-change: transform + contain: layout style paint），避免牵连父级毛玻璃背景重绘。
- *   4. ResizeObserver 经 rAF 合并防抖，杜绝 ResizeObserver loop；pointer-events: none；dispose() 100% 清理还原。
+ *   1. 双层架构：天空带画布（飘落粒子、动态雪脊高度场、彩灯/灯笼、烟花）+ 卡内底纹画布（离屏烘焙霜纹/花瓣/微光，支持打字融霜，零逐帧重绘开销）。
+ *   2. 零逐帧 ctx.shadowBlur 与零逐帧径向渐变分配：发光粒子与晕光全部走离屏精灵缓存 drawImage。
+ *   3. 物理互动：雪花落边自然累积雪脊、点击上沿雕出缺口溅雪、发送/清空一阵风横扫吹雪、鼠标划过微风推开粒子并晃动灯笼。
+ *   4. 多重省电防抖：perfMode 30/60/120fps 限帧、失焦降频、document.hidden 停帧、IntersectionObserver 离屏停帧、GPU 独立合成层与 rAF 防回环 ResizeObserver。
  */
-import { intensityProfile, perfProfile } from "./settings.mjs";
+import { intensityProfile, perfProfile, layerProfile } from "./settings.mjs";
+import { createSnowRidge, createFrostState, applyPointerWind } from "./physics.mjs";
 
-const TOP_PAD = 74;
+const TOP_PAD = 82;
 const SIDE_PAD = 26;
 const BOTTOM_PAD = 18;
 const SPRITE_CACHE_LIMIT = 96;
@@ -218,6 +219,182 @@ function blitSprite(ctx, sprite, x, y, drawSize) {
   const half = drawSize / 2;
   ctx.drawImage(sprite.canvas, x - half, y - half, drawSize, drawSize);
   return true;
+}
+
+/* ──────────────── 离屏烘焙卡内底纹层（冬日冰霜 / 四季角标 / 节日边晕） ──────────────── */
+
+function drawFrostFern(ctx, x, y, angle, len, depth, strokeColor) {
+  if (depth <= 0 || len < 3.5) return;
+  const x2 = x + Math.cos(angle) * len;
+  const y2 = y + Math.sin(angle) * len;
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = Math.max(0.55, depth * 0.45);
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+
+  const midX = x + (x2 - x) * 0.56;
+  const midY = y + (y2 - y) * 0.56;
+  drawFrostFern(ctx, midX, midY, angle + 0.56, len * 0.54, depth - 1, strokeColor);
+  drawFrostFern(ctx, midX, midY, angle - 0.56, len * 0.54, depth - 1, strokeColor);
+  drawFrostFern(ctx, x2, y2, angle + 0.14, len * 0.62, depth - 1, strokeColor);
+}
+
+function drawCornerBlossom(ctx, cx, cy, r, petalColor, coreColor) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.fillStyle = petalColor;
+  for (let i = 0; i < 5; i += 1) {
+    const a = (i * Math.PI * 2) / 5 - Math.PI / 2;
+    ctx.beginPath();
+    ctx.ellipse(Math.cos(a) * r * 0.52, Math.sin(a) * r * 0.52, r * 0.44, r * 0.28, a, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = coreColor;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 0.22, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function bakeCardAmbientLayer(doc, theme, isDark, w, h, dpr) {
+  if (!doc || typeof doc.createElement !== "function" || w < 40 || h < 24) return null;
+  const c = doc.createElement("canvas");
+  if (!c || typeof c.getContext !== "function") return null;
+  const scale = clamp(dpr || 1, 1, 1.5);
+  c.width = Math.max(40, Math.round(w * scale));
+  c.height = Math.max(24, Math.round(h * scale));
+  const bctx = c.getContext("2d");
+  if (!bctx) return null;
+  if (typeof bctx.setTransform === "function") {
+    bctx.setTransform(scale, 0, 0, scale, 0, 0);
+  }
+
+  const accent = isDark ? theme.accentDark : theme.accentLight;
+  const isFrostTheme = theme.id === "winter" || theme.id === "christmas";
+  const isBlossomTheme = theme.id === "spring" || theme.id === "valentines";
+  const isSummerTheme = theme.id === "summer" || theme.id === "dragon-boat";
+  const isAutumnTheme = theme.id === "autumn" || theme.id === "mid-autumn";
+
+  // 四角柔和氛围边晕（严格保留中央输入文字区通透明亮）
+  const corners = [
+    [0, 0],
+    [w, 0],
+    [0, h],
+    [w, h],
+  ];
+  const haloR = Math.min(w * 0.32, Math.max(68, h * 0.92));
+
+  if (isFrostTheme) {
+    for (let i = 0; i < corners.length; i += 1) {
+      const [cx, cy] = corners[i];
+      const g = bctx.createRadialGradient(cx, cy, 0, cx, cy, haloR);
+      if (isDark) {
+        g.addColorStop(0, "rgba(224, 242, 254, 0.32)");
+        g.addColorStop(0.45, "rgba(186, 230, 253, 0.14)");
+        g.addColorStop(1, "rgba(186, 230, 253, 0)");
+      } else {
+        g.addColorStop(0, "rgba(147, 197, 253, 0.34)");
+        g.addColorStop(0.48, "rgba(191, 219, 254, 0.14)");
+        g.addColorStop(1, "rgba(219, 234, 254, 0)");
+      }
+      bctx.fillStyle = g;
+      bctx.fillRect(0, 0, w, h);
+    }
+    // 顶部细微冰霜浸润带
+    const topBand = bctx.createLinearGradient(0, 0, 0, Math.min(28, h * 0.34));
+    topBand.addColorStop(0, isDark ? "rgba(224, 242, 254, 0.22)" : "rgba(147, 197, 253, 0.22)");
+    topBand.addColorStop(1, "rgba(255, 255, 255, 0)");
+    bctx.fillStyle = topBand;
+    bctx.fillRect(0, 0, w, Math.min(28, h * 0.34));
+
+    // 四角冰晶霜蕨纹
+    const fernColor = isDark ? "rgba(224, 242, 254, 0.42)" : "rgba(59, 130, 246, 0.26)";
+    bctx.lineCap = "round";
+    drawFrostFern(bctx, 4, 4, 0.42, Math.min(30, h * 0.32), 3, fernColor);
+    drawFrostFern(bctx, 18, 2, 0.92, Math.min(22, h * 0.24), 2, fernColor);
+    drawFrostFern(bctx, w - 4, 4, Math.PI - 0.42, Math.min(30, h * 0.32), 3, fernColor);
+    drawFrostFern(bctx, w - 18, 2, Math.PI - 0.92, Math.min(22, h * 0.24), 2, fernColor);
+    drawFrostFern(bctx, 4, h - 4, -0.45, Math.min(24, h * 0.26), 2, fernColor);
+    drawFrostFern(bctx, w - 4, h - 4, -Math.PI + 0.45, Math.min(24, h * 0.26), 2, fernColor);
+  } else if (isBlossomTheme) {
+    for (let i = 0; i < corners.length; i += 1) {
+      const [cx, cy] = corners[i];
+      const g = bctx.createRadialGradient(cx, cy, 0, cx, cy, haloR * 0.9);
+      g.addColorStop(0, isDark ? "rgba(244, 114, 182, 0.20)" : "rgba(244, 114, 182, 0.16)");
+      g.addColorStop(1, "rgba(244, 114, 182, 0)");
+      bctx.fillStyle = g;
+      bctx.fillRect(0, 0, w, h);
+    }
+    const pCol = isDark ? "rgba(251, 207, 232, 0.44)" : "rgba(236, 72, 153, 0.28)";
+    const cCol = isDark ? "rgba(254, 240, 138, 0.65)" : "rgba(251, 191, 36, 0.6)";
+    drawCornerBlossom(bctx, 16, 15, 7.5, pCol, cCol);
+    drawCornerBlossom(bctx, 31, 9, 4.8, pCol, cCol);
+    drawCornerBlossom(bctx, w - 16, 15, 7.2, pCol, cCol);
+    drawCornerBlossom(bctx, w - 30, 10, 4.6, pCol, cCol);
+  } else if (isSummerTheme) {
+    const tint = theme.id === "dragon-boat"
+      ? (isDark ? "rgba(52, 211, 153, 0.18)" : "rgba(16, 185, 129, 0.14)")
+      : (isDark ? "rgba(250, 204, 21, 0.16)" : "rgba(56, 189, 248, 0.14)");
+    for (let i = 0; i < corners.length; i += 1) {
+      const [cx, cy] = corners[i];
+      const g = bctx.createRadialGradient(cx, cy, 0, cx, cy, haloR * 0.9);
+      g.addColorStop(0, tint);
+      g.addColorStop(1, "rgba(0, 0, 0, 0)");
+      bctx.fillStyle = g;
+      bctx.fillRect(0, 0, w, h);
+    }
+    const glints = [[22, 16, 5], [40, 11, 3], [w - 24, 16, 5.5], [w - 42, 12, 3]];
+    for (let i = 0; i < glints.length; i += 1) {
+      const [gx, gy, gr] = glints[i];
+      const gg = bctx.createRadialGradient(gx, gy, 0, gx, gy, gr * 2.2);
+      gg.addColorStop(0, isDark ? "rgba(254, 249, 195, 0.45)" : "rgba(250, 204, 21, 0.30)");
+      gg.addColorStop(1, "rgba(254, 249, 195, 0)");
+      bctx.fillStyle = gg;
+      bctx.beginPath();
+      bctx.arc(gx, gy, gr * 2.2, 0, Math.PI * 2);
+      bctx.fill();
+    }
+  } else if (isAutumnTheme) {
+    for (let i = 0; i < corners.length; i += 1) {
+      const [cx, cy] = corners[i];
+      const g = bctx.createRadialGradient(cx, cy, 0, cx, cy, haloR * 0.92);
+      g.addColorStop(0, isDark ? "rgba(251, 146, 60, 0.22)" : "rgba(245, 158, 11, 0.16)");
+      g.addColorStop(1, "rgba(251, 146, 60, 0)");
+      bctx.fillStyle = g;
+      bctx.fillRect(0, 0, w, h);
+    }
+    bctx.fillStyle = isDark ? "rgba(251, 191, 36, 0.28)" : "rgba(217, 119, 6, 0.20)";
+    const leaves = [[16, 14, 0.4], [w - 18, 14, -0.5]];
+    for (let i = 0; i < leaves.length; i += 1) {
+      bctx.save();
+      bctx.translate(leaves[i][0], leaves[i][1]);
+      bctx.rotate(leaves[i][2]);
+      bctx.beginPath();
+      bctx.moveTo(0, -7);
+      bctx.quadraticCurveTo(8, -2, 6, 5);
+      bctx.quadraticCurveTo(0, 8, -6, 5);
+      bctx.quadraticCurveTo(-8, -2, 0, -7);
+      bctx.fill();
+      bctx.restore();
+    }
+  } else {
+    // 其余节日（春节、元宵、元旦、七夕、国庆、万圣）：柔和四角节日气氛光晕
+    bctx.save();
+    bctx.globalAlpha = isDark ? 0.18 : 0.13;
+    for (let i = 0; i < corners.length; i += 1) {
+      const [cx, cy] = corners[i];
+      const g = bctx.createRadialGradient(cx, cy, 0, cx, cy, haloR * 0.85);
+      g.addColorStop(0, accent);
+      g.addColorStop(1, "rgba(0, 0, 0, 0)");
+      bctx.fillStyle = g;
+      bctx.fillRect(0, 0, w, h);
+    }
+    bctx.restore();
+  }
+
+  return c;
 }
 
 /* ──────────────── 矢量粒子绘制函数（零 shadowBlur 热路径） ──────────────── */
@@ -504,7 +681,7 @@ function drawParticle(ctx, p, isDark, glowBoost, sprites, dpr) {
   ctx.restore();
 }
 
-/* ──────────────── 顶边特色彩蛋装饰（零 shadowBlur，复用缓存光晕精灵） ──────────────── */
+/* ──────────────── 顶边特色彩蛋装饰（含动态雪脊高度场与风场灯笼） ──────────────── */
 
 function drawMiniStar(ctx, x, y, r, color, alpha, sprites, dpr) {
   ctx.save();
@@ -524,8 +701,8 @@ function drawMiniStar(ctx, x, y, r, color, alpha, sprites, dpr) {
   ctx.restore();
 }
 
-function drawChineseLantern(ctx, lx, yTop, scale, time, phase, sprites, dpr) {
-  const sway = Math.sin(time * 2.0 + phase) * 0.12;
+function drawChineseLantern(ctx, lx, yTop, scale, time, phase, extraSway, sprites, dpr) {
+  const sway = Math.sin(time * 2.0 + phase) * 0.12 + clamp(extraSway || 0, -0.45, 0.45);
   ctx.save();
   ctx.translate(lx, yTop - 1);
   ctx.rotate(sway);
@@ -563,7 +740,50 @@ function drawChineseLantern(ctx, lx, yTop, scale, time, phase, sprites, dpr) {
   ctx.restore();
 }
 
-function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile, sprites, dpr) {
+function drawDynamicSnowRidge(ctx, snowRidge, xLeft, span, yTop, isDark, amp) {
+  const n = snowRidge.binCount;
+  const h = snowRidge.heights;
+  let peak = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (h[i] > peak) peak = h[i];
+  }
+  if (peak < 0.35) return;
+
+  const grad = ctx.createLinearGradient(xLeft, yTop - Math.max(8, peak + 2), xLeft, yTop + 4);
+  if (isDark) {
+    grad.addColorStop(0, "rgba(255, 255, 255, 0.97)");
+    grad.addColorStop(0.68, "rgba(224, 242, 254, 0.82)");
+    grad.addColorStop(1, "rgba(186, 230, 253, 0.36)");
+  } else {
+    grad.addColorStop(0, "rgba(255, 255, 255, 0.99)");
+    grad.addColorStop(0.65, "rgba(219, 234, 254, 0.88)");
+    grad.addColorStop(1, "rgba(147, 197, 253, 0.56)");
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(xLeft, yTop + 1.5);
+  for (let i = 0; i < n; i += 1) {
+    const px = xLeft + (span * i) / (n - 1);
+    const py = yTop + 0.5 - h[i];
+    if (i === 0) {
+      ctx.lineTo(px, py);
+    } else {
+      const prevX = xLeft + (span * (i - 1)) / (n - 1);
+      const prevY = yTop + 0.5 - h[i - 1];
+      ctx.quadraticCurveTo(prevX, prevY, (prevX + px) * 0.5, (prevY + py) * 0.5);
+    }
+  }
+  ctx.lineTo(xLeft + span, yTop + 1.5);
+  ctx.closePath();
+
+  ctx.strokeStyle = isDark ? "rgba(186, 230, 253, 0.30)" : "rgba(59, 130, 246, 0.16)";
+  ctx.lineWidth = 2.8 * Math.min(1.4, amp);
+  ctx.stroke();
+  ctx.fillStyle = grad;
+  ctx.fill();
+}
+
+function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile, sprites, dpr, physState) {
   const x0 = SIDE_PAD;
   const x1 = SIDE_PAD + cardW;
   const yTop = TOP_PAD;
@@ -575,46 +795,30 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile, sprites,
   ctx.save();
 
   if (theme.rimStyle === "snow-frost") {
-    const thick = festiveLevel ? 1.45 : richLevel ? 1.2 : 1.0;
-    const grad = ctx.createLinearGradient(x0, yTop - 9 * thick, x0, yTop + 4);
-    if (isDark) {
-      grad.addColorStop(0, "rgba(255, 255, 255, 0.96)");
-      grad.addColorStop(1, "rgba(186, 230, 253, 0.42)");
-    } else {
-      grad.addColorStop(0, "rgba(255, 255, 255, 0.99)");
-      grad.addColorStop(1, "rgba(147, 197, 253, 0.62)");
-    }
-    const mounds = [
-      { start: 0.03, end: 0.35, peak: 5.8 * thick },
-      { start: 0.39, end: 0.66, peak: 4.5 * thick },
-      { start: 0.70, end: 0.96, peak: 6.2 * thick },
-    ];
-    for (let i = 0; i < mounds.length; i += 1) {
-      const m = mounds[i];
-      const sx = x0 + r * 0.62 + (cardW - r * 1.24) * m.start;
-      const ex = x0 + r * 0.62 + (cardW - r * 1.24) * m.end;
-      const mid = (sx + ex) / 2;
-      ctx.beginPath();
-      ctx.moveTo(sx, yTop + 1);
-      ctx.quadraticCurveTo(sx + (mid - sx) * 0.45, yTop - m.peak, mid, yTop - m.peak * 0.74);
-      ctx.quadraticCurveTo(mid + (ex - mid) * 0.55, yTop - m.peak * 1.08, ex, yTop + 1);
-      ctx.closePath();
-      // 轻柔双层冰霜外晕描边（替代高开销 shadowBlur）
-      ctx.strokeStyle = isDark ? "rgba(186, 230, 253, 0.28)" : "rgba(59, 130, 246, 0.16)";
-      ctx.lineWidth = 3.2 * Math.min(1.4, amp);
-      ctx.stroke();
-      ctx.fillStyle = grad;
-      ctx.fill();
-    }
+    const ridgeLeft = x0 + r * 0.55;
+    const ridgeSpan = Math.max(40, cardW - r * 1.1);
+    drawDynamicSnowRidge(ctx, physState.snowRidge, ridgeLeft, ridgeSpan, yTop, isDark, amp);
+
     if (richLevel) {
       const glintPts = [0.16, 0.52, 0.84];
       for (let i = 0; i < glintPts.length; i += 1) {
-        const gx = x0 + r + (cardW - r * 2) * glintPts[i];
-        const pulse = 0.35 + 0.65 * Math.abs(Math.sin(time * 2.2 + i * 2.1));
-        drawMiniStar(ctx, gx, yTop - 4 * thick, festiveLevel ? 4.8 : 3.6, isDark ? "#e0f2fe" : "#38bdf8", pulse, sprites, dpr);
+        const gx = ridgeLeft + ridgeSpan * glintPts[i];
+        const gh = physState.snowRidge.sample(glintPts[i]);
+        if (gh > 1.2) {
+          const pulse = 0.35 + 0.65 * Math.abs(Math.sin(time * 2.2 + i * 2.1));
+          drawMiniStar(ctx, gx, yTop - gh - 1, festiveLevel ? 4.8 : 3.6, isDark ? "#e0f2fe" : "#38bdf8", pulse, sprites, dpr);
+        }
       }
     }
   } else if (theme.rimStyle === "christmas-lights") {
+    // 圣诞节同时叠加轻柔薄积雪脊 + 复古呼吸彩灯串
+    const ridgeLeft = x0 + r * 0.55;
+    const ridgeSpan = Math.max(40, cardW - r * 1.1);
+    ctx.save();
+    ctx.globalAlpha = 0.72;
+    drawDynamicSnowRidge(ctx, physState.snowRidge, ridgeLeft, ridgeSpan, yTop, isDark, amp * 0.85);
+    ctx.restore();
+
     const left = x0 + r * 0.65;
     const right = x1 - r * 0.65;
     const span = right - left;
@@ -670,11 +874,12 @@ function drawRimDecor(ctx, theme, cardW, radius, time, isDark, profile, sprites,
     ctx.stroke();
 
     const baseScale = festiveLevel ? 1.25 : richLevel ? 1.1 : 1.0;
-    drawChineseLantern(ctx, x0 + r + 14, yTop, baseScale, time, 0, sprites, dpr);
-    drawChineseLantern(ctx, x1 - r - 14, yTop, baseScale, time, 1.4, sprites, dpr);
+    const extra = physState.lanternSway;
+    drawChineseLantern(ctx, x0 + r + 14, yTop, baseScale, time, 0, extra, sprites, dpr);
+    drawChineseLantern(ctx, x1 - r - 14, yTop, baseScale, time, 1.4, extra * 0.9, sprites, dpr);
     if (richLevel && cardW > 360) {
-      drawChineseLantern(ctx, x0 + r + 48, yTop + 1, baseScale * 0.78, time, 0.7, sprites, dpr);
-      drawChineseLantern(ctx, x1 - r - 48, yTop + 1, baseScale * 0.78, time, 2.2, sprites, dpr);
+      drawChineseLantern(ctx, x0 + r + 48, yTop + 1, baseScale * 0.78, time, 0.7, extra * 1.15, sprites, dpr);
+      drawChineseLantern(ctx, x1 - r - 48, yTop + 1, baseScale * 0.78, time, 2.2, extra * 1.05, sprites, dpr);
     }
     if (festiveLevel) {
       const pulse = 0.55 + 0.45 * Math.sin(time * 3.1);
@@ -742,7 +947,29 @@ export function createSeasonalRenderer(cardEl, options = {}) {
   if (forcedRelative) {
     cardEl.style.position = "relative";
   }
+  if (typeof cardEl.setAttribute === "function") {
+    cardEl.setAttribute("data-dsc-card", "1");
+  }
 
+  // 1) 卡内底纹层（排在卡片首子节点，位于文字与工具栏之下，用于冬日融霜与四季角标）
+  const cardCanvas = doc.createElement("canvas");
+  cardCanvas.setAttribute("data-dsc-part", "card-canvas");
+  cardCanvas.setAttribute("aria-hidden", "true");
+  cardCanvas.style.position = "absolute";
+  cardCanvas.style.inset = "0";
+  cardCanvas.style.pointerEvents = "none";
+  cardCanvas.style.borderRadius = "inherit";
+  cardCanvas.style.zIndex = "0";
+  cardCanvas.style.transform = "translateZ(0)";
+  cardCanvas.style.willChange = "transform";
+  cardCanvas.style.contain = "layout style paint";
+  if (typeof cardEl.insertBefore === "function" && cardEl.firstChild) {
+    cardEl.insertBefore(cardCanvas, cardEl.firstChild);
+  } else {
+    cardEl.appendChild(cardCanvas);
+  }
+
+  // 2) 天空带画布（粒子、动态雪脊、灯笼彩灯与烟花）
   const canvas = doc.createElement("canvas");
   canvas.setAttribute("data-dsc-part", "canvas");
   canvas.setAttribute("aria-hidden", "true");
@@ -750,15 +977,16 @@ export function createSeasonalRenderer(cardEl, options = {}) {
   canvas.style.pointerEvents = "none";
   canvas.style.left = -SIDE_PAD + "px";
   canvas.style.top = -TOP_PAD + "px";
-  canvas.style.zIndex = "3";
-  // 提升为独立 GPU 合成层，避免粒子重绘牵连父级输入框毛玻璃背景重新模糊
   canvas.style.transform = "translateZ(0)";
   canvas.style.willChange = "transform";
   canvas.style.contain = "layout style paint";
   cardEl.appendChild(canvas);
 
   const ctx = canvas.getContext ? canvas.getContext("2d") : null;
+  const cardCtx = cardCanvas.getContext ? cardCanvas.getContext("2d") : null;
   const sprites = createSpriteCache(doc);
+  const snowRidge = createSnowRidge(64);
+  const frost = createFrostState();
 
   let theme = options.theme;
   let settings = options.settings;
@@ -770,13 +998,26 @@ export function createSeasonalRenderer(cardEl, options = {}) {
   let currentDpr = 1;
   let lastCanvasW = 0;
   let lastCanvasH = 0;
+  let cardPattern = null;
+  let lastCardAlpha = -1;
   let isFocused = typeof doc.hasFocus === "function" ? doc.hasFocus() : true;
+  let isInViewport = true;
 
+  // 物理风场、阵风吹雪与灯笼摆动状态
   let particles = [];
   let fireworks = [];
   let spawnAcc = 0;
   let fwCooldown = rand(1.1, 2.2);
   let windGust = 0;
+  let gustActive = false;
+  let gustProgress = 0;
+  let lanternSway = 0;
+  let lanternSwayVel = 0;
+
+  let cachedRect = null;
+  let cachedRectAt = 0;
+  let lastPointer = null;
+
   let rafId = null;
   let resizeRafId = null;
   let lastRenderTs = 0;
@@ -790,6 +1031,22 @@ export function createSeasonalRenderer(cardEl, options = {}) {
 
   function currentPerf() {
     return perfProfile(settings.perfMode);
+  }
+
+  function hasSnowRidge() {
+    return Boolean(theme && (theme.rimStyle === "snow-frost" || theme.rimStyle === "christmas-lights"));
+  }
+
+  function ridgeMaxHeight() {
+    const prof = currentProfile();
+    const base = theme && theme.rimStyle === "christmas-lights" ? 5.5 : 8.5;
+    return clamp(base * (0.72 + 0.34 * prof.mult), 4.5, 16.5);
+  }
+
+  function applyLayerMode() {
+    if (disposed) return;
+    const lp = layerProfile(settings.layerMode);
+    canvas.style.zIndex = String(lp.zIndex);
   }
 
   function applyCardAura() {
@@ -809,9 +1066,45 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     cardEl.style.borderColor = border;
   }
 
+  function rebuildCardPattern() {
+    cardPattern = bakeCardAmbientLayer(doc, theme, isDark, cardW, cardH, currentDpr);
+    lastCardAlpha = -1;
+  }
+
+  function renderCardLayer(force) {
+    if (!cardCtx || disposed) return;
+    if (!settings.enabled || !settings.cardLayer || !cardPattern) {
+      if (lastCardAlpha !== 0) {
+        cardCtx.clearRect(0, 0, cardW, cardH);
+        lastCardAlpha = 0;
+      }
+      return;
+    }
+    const prof = currentProfile();
+    const isFrostTheme = theme.id === "winter" || theme.id === "christmas";
+    const intensityAlpha = clamp(0.62 + 0.24 * prof.glowBoost, 0.55, 1.0);
+    const dynamicAlpha = isFrostTheme
+      ? clamp(frost.getLevel() * intensityAlpha, 0.04, 1)
+      : clamp((0.76 + 0.14 * Math.sin(elapsed * 1.1)) * intensityAlpha, 0.35, 0.95);
+
+    if (!force && Math.abs(dynamicAlpha - lastCardAlpha) < 0.005) return;
+    lastCardAlpha = dynamicAlpha;
+    cardCtx.clearRect(0, 0, cardW, cardH);
+    if (typeof cardCtx.drawImage === "function") {
+      cardCtx.save();
+      cardCtx.globalAlpha = dynamicAlpha;
+      cardCtx.drawImage(cardPattern, 0, 0, cardW, cardH);
+      cardCtx.restore();
+    }
+  }
+
   function resize(force) {
     if (disposed) return;
     const rect = typeof cardEl.getBoundingClientRect === "function" ? cardEl.getBoundingClientRect() : null;
+    if (rect) {
+      cachedRect = rect;
+      cachedRectAt = Date.now();
+    }
     const nextW = Math.max(200, Math.round((rect && rect.width) || cardEl.clientWidth || 640));
     const nextH = Math.max(56, Math.round((rect && rect.height) || cardEl.clientHeight || 110));
     const perf = currentPerf();
@@ -831,6 +1124,7 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       const r = parseFloat(win.getComputedStyle(cardEl).borderTopLeftRadius);
       if (!Number.isNaN(r)) cardRadius = r;
     }
+
     const totalW = cardW + SIDE_PAD * 2;
     const totalH = cardH + TOP_PAD + BOTTOM_PAD;
     const pxW = Math.round(totalW * currentDpr);
@@ -847,6 +1141,17 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     if (ctx && typeof ctx.setTransform === "function") {
       ctx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
     }
+
+    const cardScale = clamp(currentDpr, 1, 1.5);
+    cardCanvas.style.width = cardW + "px";
+    cardCanvas.style.height = cardH + "px";
+    cardCanvas.width = Math.round(cardW * cardScale);
+    cardCanvas.height = Math.round(cardH * cardScale);
+    if (cardCtx && typeof cardCtx.setTransform === "function") {
+      cardCtx.setTransform(cardScale, 0, 0, cardScale, 0, 0);
+    }
+    rebuildCardPattern();
+    renderCardLayer(true);
   }
 
   function scheduleResize() {
@@ -861,7 +1166,7 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     }
   }
 
-  function spawnParticle(burstOrigin) {
+  function spawnParticle(burstOrigin, customVel) {
     const prof = currentProfile();
     const palette = isDark ? theme.colorsDark : theme.colorsLight;
     const kind = pick(theme.particleKinds);
@@ -874,20 +1179,21 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       const angle = rand(-Math.PI * 0.94, -Math.PI * 0.06);
       const speed = rand(42, 108) * (0.9 + 0.14 * prof.sizeBoost);
       particles.push({
-        kind,
+        kind: (customVel && customVel.kind) || kind,
         color: pick(palette),
-        x: burstOrigin.x + rand(-22, 22),
-        y: burstOrigin.y + rand(-6, 6),
-        vx: Math.cos(angle) * speed + theme.wind * 0.35,
-        vy: Math.sin(angle) * speed,
-        size: size * rand(0.92, 1.25),
+        x: burstOrigin.x + rand(-18, 18),
+        y: burstOrigin.y + rand(-6, 4),
+        vx: customVel && typeof customVel.vx === "number" ? customVel.vx : Math.cos(angle) * speed + theme.wind * 0.35,
+        vy: customVel && typeof customVel.vy === "number" ? customVel.vy : Math.sin(angle) * speed,
+        size: size * rand(0.86, 1.2),
         rot: rand(0, Math.PI * 2),
         vrot: rand(-3.8, 3.8),
         phase: rand(0, Math.PI * 2),
         alpha: 0.98,
         life: 0,
-        maxLife: rand(1.2, 2.4),
+        maxLife: rand(1.1, 2.2),
         burst: true,
+        deposited: true,
       });
       return;
     }
@@ -896,7 +1202,7 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       kind,
       color: pick(palette),
       x: rand(SIDE_PAD * 0.35, totalW - SIDE_PAD * 0.35),
-      y: rising ? totalH - rand(4, 28) : rand(2, TOP_PAD * 0.62),
+      y: rising ? totalH - rand(4, 28) : rand(2, TOP_PAD * 0.56),
       vx: theme.wind * rand(0.35, 1.15) + rand(-9, 9),
       vy: rising ? -rand(16, 34) : rand(15, 34) * (Math.abs(theme.gravity) / 20),
       size,
@@ -907,14 +1213,15 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       life: 0,
       maxLife: rand(3.4, 6.6),
       burst: false,
+      deposited: false,
     });
   }
 
-  function spawnFirework(cx) {
+  function spawnFirework(cx, cy) {
     const prof = currentProfile();
     const palette = theme.fireworkPalette || (isDark ? theme.colorsDark : theme.colorsLight);
     const x = typeof cx === "number" ? cx : rand(SIDE_PAD + 38, SIDE_PAD + cardW - 38);
-    const y = rand(14, TOP_PAD - 14);
+    const y = typeof cy === "number" ? clamp(cy, 12, TOP_PAD - 10) : rand(14, TOP_PAD - 14);
     const count = reducedMotion ? 8 : Math.round(14 * clamp(prof.fwBoost, 0.7, 1.85));
     const baseColor = pick(palette);
     const secondaryColor = pick(palette);
@@ -935,6 +1242,62 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     }
   }
 
+  function triggerGust() {
+    if (disposed || !settings.enabled) return;
+    gustActive = true;
+    gustProgress = 0;
+    windGust = clamp(windGust + 46, -68, 72);
+    lanternSwayVel = clamp(lanternSwayVel + 2.4, -4.5, 4.5);
+    // 吹散当前所有在场粒子
+    for (let i = 0; i < particles.length; i += 1) {
+      const p = particles[i];
+      p.vx = clamp(p.vx + rand(48, 102), -140, 140);
+      p.vy = clamp(p.vy - rand(18, 52), -120, 120);
+    }
+    ensureRunning();
+  }
+
+  function carveAt(normX) {
+    if (disposed || !settings.enabled) return 0;
+    const r = clamp(cardRadius || 16, 6, Math.min(28, cardW * 0.25));
+    const ridgeLeft = SIDE_PAD + r * 0.55;
+    const ridgeSpan = Math.max(40, cardW - r * 1.1);
+    const nx = clamp(normX, 0, 1);
+    const px = ridgeLeft + ridgeSpan * nx;
+    const prof = currentProfile();
+    const hardCap = Math.max(96, Math.round(theme.maxParticles * prof.mult * 1.9));
+
+    if (hasSnowRidge() && settings.rimDecor) {
+      const removed = snowRidge.carve(nx, 0.085, Math.max(4.5, ridgeMaxHeight() * 0.65));
+      const puffCount = clamp(Math.round(5 + removed * 0.45), 5, 16);
+      for (let i = 0; i < puffCount; i += 1) {
+        if (particles.length < hardCap) {
+          spawnParticle(
+            { x: px, y: TOP_PAD - 2 },
+            { vx: rand(-68, 68), vy: -rand(44, 118), kind: i % 2 === 0 ? "snowdot" : "snowflake" }
+          );
+        }
+      }
+      ensureRunning();
+      return removed;
+    }
+
+    if (theme.hasFireworks) {
+      spawnFirework(px, TOP_PAD - 26);
+      ensureRunning();
+      return 1;
+    }
+
+    for (let i = 0; i < 8; i += 1) {
+      if (particles.length < hardCap) {
+        spawnParticle({ x: px, y: TOP_PAD - 4 });
+      }
+    }
+    lanternSwayVel = clamp(lanternSwayVel + (nx < 0.5 ? 2.1 : -2.1), -4.5, 4.5);
+    ensureRunning();
+    return 1;
+  }
+
   function step(dt) {
     elapsed += dt;
     const prof = currentProfile();
@@ -942,8 +1305,47 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     const maxCount = Math.max(4, Math.round(theme.maxParticles * mult));
     const totalW = cardW + SIDE_PAD * 2;
     const totalH = cardH + TOP_PAD + BOTTOM_PAD;
+    const r = clamp(cardRadius || 16, 6, Math.min(28, cardW * 0.25));
+    const ridgeLeft = SIDE_PAD + r * 0.55;
+    const ridgeSpan = Math.max(40, cardW - r * 1.1);
+    const snowActive = hasSnowRidge() && settings.rimDecor;
+    const maxRidgeH = ridgeMaxHeight();
 
+    // 阵风衰减与灯笼阻尼弹簧摆动
     windGust *= Math.pow(0.18, dt);
+    lanternSwayVel += (-18 * lanternSway - 3.6 * lanternSwayVel) * dt;
+    lanternSway = clamp(lanternSway + lanternSwayVel * dt, -0.5, 0.5);
+
+    // 霜层动力学步进
+    frost.step(dt);
+
+    // 阵风扫过雪脊：把雪脊逐段削低并扬起雪尘
+    if (gustActive) {
+      const prevProg = gustProgress;
+      gustProgress = Math.min(1, gustProgress + dt / 0.52);
+      if (snowActive) {
+        const swept = snowRidge.sweepRange(prevProg, gustProgress, 0.78);
+        const hardCap = Math.max(110, Math.round(theme.maxParticles * prof.mult * 2.1));
+        for (let i = 0; i < swept.length; i += 1) {
+          const s = swept[i];
+          if (particles.length >= hardCap) break;
+          if (Math.random() < 0.75) {
+            const sx = ridgeLeft + ridgeSpan * s.normX;
+            spawnParticle(
+              { x: sx, y: TOP_PAD - s.heightBefore * 0.5 },
+              { vx: rand(70, 145), vy: -rand(34, 96), kind: i % 3 === 0 ? "snowflake" : "snowdot" }
+            );
+          }
+        }
+      }
+      if (gustProgress >= 1) {
+        gustActive = false;
+      }
+    }
+
+    if (snowActive) {
+      snowRidge.relax(dt, maxRidgeH, 0.16 * Math.min(1.6, prof.mult));
+    }
 
     spawnAcc += theme.spawnRate * mult * dt;
     while (spawnAcc >= 1 && particles.length < maxCount) {
@@ -968,15 +1370,35 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       p.life += dt;
       p.phase += dt * 2.2;
       if (p.burst) {
-        p.vy += 84 * dt;
+        p.vy += 88 * dt;
         p.vx *= Math.pow(0.55, dt);
       } else {
         p.vx += (Math.sin(p.phase) * 11 + windGust) * dt;
-        p.vx = clamp(p.vx, -72, 72);
+        p.vx = clamp(p.vx, -96, 96);
       }
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.rot += p.vrot * dt;
+
+      // 雪花落到卡片上沿时真实累积到动态雪脊
+      if (
+        snowActive &&
+        !p.deposited &&
+        !p.burst &&
+        p.vy > 0 &&
+        p.y >= TOP_PAD - 3 &&
+        p.y <= TOP_PAD + 6 &&
+        p.x >= ridgeLeft &&
+        p.x <= ridgeLeft + ridgeSpan
+      ) {
+        p.deposited = true;
+        const nx = (p.x - ridgeLeft) / ridgeSpan;
+        snowRidge.deposit(nx, 0.42 * Math.min(1.6, prof.sizeBoost), maxRidgeH);
+        // 在「面板之下」层级时，落到上沿的雪花被雪脊吸收，不穿入输入区
+        if (settings.layerMode === "under") {
+          continue;
+        }
+      }
 
       const t = p.life / p.maxLife;
       const fadeIn = Math.min(1, p.life / 0.32);
@@ -984,7 +1406,7 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       const baseAlpha = p.burst ? 0.98 : clamp(0.84 * (0.9 + 0.1 * prof.glowBoost), 0.72, 0.96);
       p.alpha = fadeIn * fadeOut * baseAlpha;
 
-      const inBounds = p.x > -28 && p.x < totalW + 28 && p.y > -28 && p.y < totalH + 28;
+      const inBounds = p.x > -34 && p.x < totalW + 34 && p.y > -34 && p.y < totalH + 34;
       if (p.life < p.maxLife && inBounds) {
         nextParticles.push(p);
       }
@@ -1009,11 +1431,15 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     const totalW = cardW + SIDE_PAD * 2;
     const totalH = cardH + TOP_PAD + BOTTOM_PAD;
     ctx.clearRect(0, 0, totalW, totalH);
+    renderCardLayer(false);
     if (!settings.enabled) return;
 
     const prof = currentProfile();
     if (settings.rimDecor) {
-      drawRimDecor(ctx, theme, cardW, cardRadius, elapsed, isDark, prof, sprites, currentDpr);
+      drawRimDecor(ctx, theme, cardW, cardRadius, elapsed, isDark, prof, sprites, currentDpr, {
+        snowRidge,
+        lanternSway,
+      });
     }
 
     for (let i = 0; i < particles.length; i += 1) {
@@ -1040,7 +1466,7 @@ export function createSeasonalRenderer(cardEl, options = {}) {
 
   function tick(ts) {
     if (disposed) return;
-    if (doc.hidden || !settings.enabled) {
+    if (doc.hidden || !isInViewport || !settings.enabled) {
       rafId = null;
       return;
     }
@@ -1063,7 +1489,7 @@ export function createSeasonalRenderer(cardEl, options = {}) {
   }
 
   function ensureRunning() {
-    if (disposed || !settings.enabled || doc.hidden) return;
+    if (disposed || !settings.enabled || doc.hidden || !isInViewport) return;
     if (rafId === null && typeof win.requestAnimationFrame === "function") {
       lastRenderTs = 0;
       rafId = win.requestAnimationFrame(tick);
@@ -1074,6 +1500,59 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     if (rafId !== null && typeof win.cancelAnimationFrame === "function") {
       win.cancelAnimationFrame(rafId);
       rafId = null;
+    }
+  }
+
+  function getFreshRect() {
+    const now = Date.now();
+    if (!cachedRect || now - cachedRectAt > 250) {
+      if (typeof cardEl.getBoundingClientRect === "function") {
+        cachedRect = cardEl.getBoundingClientRect();
+        cachedRectAt = now;
+      }
+    }
+    return cachedRect;
+  }
+
+  function onPointerMove(e) {
+    if (disposed || !settings.enabled || !settings.pointerWind || doc.hidden || !isInViewport) return;
+    const rect = getFreshRect();
+    if (!rect) return;
+    const px = e.clientX - (rect.left - SIDE_PAD);
+    const py = e.clientY - (rect.top - TOP_PAD);
+    const totalW = cardW + SIDE_PAD * 2;
+    const totalH = cardH + TOP_PAD + BOTTOM_PAD;
+    if (px < -16 || px > totalW + 16 || py < -16 || py > totalH + 16) {
+      lastPointer = null;
+      return;
+    }
+    const now = typeof e.timeStamp === "number" && e.timeStamp > 0 ? e.timeStamp : Date.now();
+    if (lastPointer) {
+      const dtMs = now - lastPointer.t;
+      if (dtMs >= 12 && dtMs < 240) {
+        const vx = ((px - lastPointer.x) / dtMs) * 1000;
+        const vy = ((py - lastPointer.y) / dtMs) * 1000;
+        applyPointerWind(particles, px, py, vx, vy, theme.id);
+        if (theme.rimStyle === "spring-lanterns" && Math.abs(py - TOP_PAD) < 42) {
+          lanternSwayVel = clamp(lanternSwayVel + clamp(vx * 0.0025, -1.8, 1.8), -4.5, 4.5);
+        }
+      }
+    }
+    lastPointer = { x: px, y: py, t: now };
+  }
+
+  function onPointerDown(e) {
+    if (disposed || !settings.enabled || !settings.pointerWind || e.button !== 0) return;
+    const rect = getFreshRect();
+    if (!rect) return;
+    const px = e.clientX - (rect.left - SIDE_PAD);
+    const py = e.clientY - (rect.top - TOP_PAD);
+    const r = clamp(cardRadius || 16, 6, Math.min(28, cardW * 0.25));
+    const ridgeLeft = SIDE_PAD + r * 0.55;
+    const ridgeSpan = Math.max(40, cardW - r * 1.1);
+    // 仅响应输入框上沿天空带与雪脊区域点击，不干扰输入框正文点击
+    if (px >= ridgeLeft && px <= ridgeLeft + ridgeSpan && py >= 0 && py <= TOP_PAD + 10) {
+      carveAt((px - ridgeLeft) / ridgeSpan);
     }
   }
 
@@ -1088,6 +1567,7 @@ export function createSeasonalRenderer(cardEl, options = {}) {
 
   function onBlur() {
     isFocused = false;
+    lastPointer = null;
   }
 
   let ro = null;
@@ -1095,14 +1575,39 @@ export function createSeasonalRenderer(cardEl, options = {}) {
     ro = new win.ResizeObserver(() => scheduleResize());
     ro.observe(cardEl);
   }
+
+  let io = null;
+  if (typeof win.IntersectionObserver === "function") {
+    try {
+      io = new win.IntersectionObserver(
+        (entries) => {
+          const entry = entries && entries[entries.length - 1];
+          if (!entry) return;
+          isInViewport = Boolean(entry.isIntersecting);
+          if (!isInViewport) stopLoop();
+          else ensureRunning();
+        },
+        { threshold: 0.01 }
+      );
+      io.observe(cardEl);
+    } catch {
+      io = null;
+    }
+  }
+
   doc.addEventListener("visibilitychange", onVisibilityChange);
   if (typeof win.addEventListener === "function") {
     win.addEventListener("focus", onFocus);
     win.addEventListener("blur", onBlur);
+    win.addEventListener("pointermove", onPointerMove, { passive: true, capture: true });
+    win.addEventListener("pointerdown", onPointerDown, { passive: true, capture: true });
   }
 
+  snowRidge.seed(ridgeMaxHeight());
+  applyLayerMode();
   resize(true);
   applyCardAura();
+
   if (settings.enabled) {
     const prof = currentProfile();
     const seedCount = Math.min(28, Math.max(4, Math.round(theme.maxParticles * prof.mult * 0.4)));
@@ -1119,6 +1624,8 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       const themeChanged = next.theme && next.theme.id !== theme.id;
       const intensityChanged = next.settings && next.settings.intensity !== settings.intensity;
       const perfChanged = next.settings && next.settings.perfMode !== settings.perfMode;
+      const layerChanged = next.settings && next.settings.layerMode !== settings.layerMode;
+      const cardLayerChanged = next.settings && next.settings.cardLayer !== settings.cardLayer;
       const darkChanged = typeof next.isDark === "boolean" && next.isDark !== isDark;
       if (next.theme) theme = next.theme;
       if (next.settings) settings = next.settings;
@@ -1127,9 +1634,18 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       if (themeChanged) {
         particles = [];
         fireworks = [];
+        frost.reset();
+        snowRidge.seed(ridgeMaxHeight());
+      } else if (intensityChanged && hasSnowRidge()) {
+        snowRidge.seed(ridgeMaxHeight());
       }
-      if (perfChanged || darkChanged) {
+      if (layerChanged) {
+        applyLayerMode();
+      }
+      if (perfChanged || darkChanged || themeChanged) {
         resize(true);
+      } else if (cardLayerChanged) {
+        renderCardLayer(true);
       }
       applyCardAura();
       if (!settings.enabled) {
@@ -1147,6 +1663,16 @@ export function createSeasonalRenderer(cardEl, options = {}) {
         ensureRunning();
       }
     },
+    notifyDraft(len) {
+      if (disposed || !settings.enabled) return;
+      const res = frost.notifyDraft(len);
+      if (res.cleared && settings.typingBurst) {
+        triggerGust();
+      }
+      ensureRunning();
+    },
+    triggerGust,
+    carveAt,
     triggerBurst(kind = "typing") {
       if (disposed || !settings.enabled || !settings.typingBurst) return;
       const prof = currentProfile();
@@ -1161,25 +1687,36 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       for (let i = 0; i < count; i += 1) {
         if (particles.length < hardCap) spawnParticle(origin);
       }
-      if (kind === "send" && (theme.hasFireworks || (theme.festiveSparkleBurst && prof.mult >= 1.5))) {
-        spawnFirework(origin.x);
-        if (prof.mult >= 2.3) {
-          spawnFirework(rand(SIDE_PAD + 48, SIDE_PAD + Math.max(72, cardW - 48)));
+      if (kind === "send") {
+        triggerGust();
+        if (theme.hasFireworks || (theme.festiveSparkleBurst && prof.mult >= 1.5)) {
+          spawnFirework(origin.x);
+          if (prof.mult >= 2.3) {
+            spawnFirework(rand(SIDE_PAD + 48, SIDE_PAD + Math.max(72, cardW - 48)));
+          }
         }
       }
       ensureRunning();
     },
     getStats() {
       const perf = currentPerf();
+      const lp = layerProfile(settings.layerMode);
       return {
         themeId: theme.id,
         intensity: settings.intensity,
         perfMode: perf.id,
+        layerMode: lp.id,
+        zIndex: lp.zIndex,
         targetFps: isFocused ? perf.fps : perf.blurFps,
         dpr: currentDpr,
         renderedFrames,
         particleCount: particles.length,
         fireworkCount: fireworks.length,
+        frostLevel: Number(frost.getLevel().toFixed(3)),
+        ridgeAvg: Number(snowRidge.averageHeight().toFixed(3)),
+        gustActive,
+        isInViewport,
+        cardLayerEnabled: Boolean(settings.cardLayer),
         running: rafId !== null,
         disposed,
       };
@@ -1196,13 +1733,23 @@ export function createSeasonalRenderer(cardEl, options = {}) {
       if (typeof win.removeEventListener === "function") {
         win.removeEventListener("focus", onFocus);
         win.removeEventListener("blur", onBlur);
+        win.removeEventListener("pointermove", onPointerMove, { capture: true });
+        win.removeEventListener("pointerdown", onPointerDown, { capture: true });
       }
       if (ro) {
         try { ro.disconnect(); } catch { /* ignore */ }
       }
+      if (io) {
+        try { io.disconnect(); } catch { /* ignore */ }
+      }
       sprites.clear();
+      cardPattern = null;
       if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
+      if (cardCanvas.parentNode) cardCanvas.parentNode.removeChild(cardCanvas);
       try {
+        if (typeof cardEl.removeAttribute === "function") {
+          cardEl.removeAttribute("data-dsc-card");
+        }
         cardEl.style.boxShadow = prevBoxShadow;
         cardEl.style.borderColor = prevBorderColor;
         if (forcedRelative) cardEl.style.position = prevPosition;

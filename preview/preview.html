@@ -95,11 +95,24 @@
     };
     intensityBar.appendChild(modeBtn);
 
-    document.getElementById("input").addEventListener("input", () => renderer.triggerBurst("typing"));
-    document.getElementById("input").addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); renderer.triggerBurst("send"); }
+    document.getElementById("input").addEventListener("input", (e) => {
+      renderer.notifyDraft(e.target.value.length);
+      renderer.triggerBurst("typing");
     });
-    document.getElementById("sendBtn").addEventListener("click", () => renderer.triggerBurst("send"));
+    document.getElementById("input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        renderer.triggerBurst("send");
+        e.target.value = "";
+        renderer.notifyDraft(0);
+      }
+    });
+    document.getElementById("sendBtn").addEventListener("click", () => {
+      renderer.triggerBurst("send");
+      const inp = document.getElementById("input");
+      inp.value = "";
+      renderer.notifyDraft(0);
+    });
     refresh();
   </script>
 </body>
